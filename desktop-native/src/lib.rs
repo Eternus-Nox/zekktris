@@ -10,7 +10,6 @@ pub mod config;
 pub mod downloads;
 pub mod idle;
 pub mod notice;
-#[cfg(unix)]
 pub mod once;
 pub mod server;
 pub mod title;

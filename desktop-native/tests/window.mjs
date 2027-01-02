@@ -1,98 +1,40 @@
-// The real window on this Mac, with a made-up server behind it. Build it first: bash tests/build.sh
+// The real window, with a made-up server behind it. Build it first: bash tests/build.sh
 //   node --test tests/window.mjs
-// Nobody sees or hears anything of it: the window is as small as a stamp and nearly invisible, microphone and camera are
-// made up, and what would open in the browser is only written down.
+// On a Mac nobody sees or hears anything of it: the window is as small as a stamp and nearly invisible, microphone and
+// camera are made up, and what would open in the browser is only written down. On Windows the window is a real one, and the
+// mouse and the keys are too: run it on a computer that nobody needs in the meantime.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer as createSecure } from 'node:https';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
-import { forget, settings, start, until, wait, written } from './app.mjs';
+import { WINDOWS, settings, start, until, wait, written } from './app.mjs';
+import { app, at, elsewhere, home, html, question, scratch } from './made-up.mjs';
 
-// ── A made-up server ──
-
-/** `pages`: what it answers, by path. Without an entry: a small page. `asked`: who wanted what. */
-async function server(port = 0) {
-  const it = { asked: [], pages: {}, open: new Set() };
-  const http = createServer((request, answer) => {
-    it.asked.push({ path: request.url, cookie: request.headers.cookie ?? '', agent: request.headers['user-agent'] });
-    const page = it.pages[request.url.split('?')[0]] ?? it.pages['*'];
-    if (page) return page(request, answer);
-    if (request.url === '/api/v1/instance/info') return json(answer, { software: 'zekktris' });
-    html(answer, `<title>At home</title><h1>${request.url}</h1>`);
-  });
-  http.on('connection', (socket) => it.open.add(socket.on('close', () => it.open.delete(socket))));
-  it.listen = () => new Promise((done) => http.listen(it.port ?? port, '127.0.0.1', done));
-  it.stop = () => new Promise((done) => (http.close(done), it.open.forEach((socket) => socket.destroy())));
-  await it.listen();
-  it.port = http.address().port;
-  it.origin = `http://127.0.0.1:${it.port}`;
-  it.wanted = (path) => it.asked.filter((a) => a.path === path).length;
-  return it;
-}
-const html = (answer, body) => answer.writeHead(200, { 'content-type': 'text/html' }).end(body);
-const json = (answer, body) => answer.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
-
-const scratch = mkdtempSync(join(tmpdir(), 'zk-window-'));
-let home, elsewhere;
-before(async () => {
-  home = await server();
-  elsewhere = await server();
-});
-after(async () => {
-  await Promise.all([home.stop(), elsewhere.stop()]);
-  rmSync(scratch, { recursive: true });
-  forget();
-});
-
-/**
- * One start of the app, at the made-up server. It ends with the test, also when that fails. `given`: what it is started
- * with. `of`: its settings. `first`: done before it starts; then the test doesn't wait for the page.
- */
-function app(name, run, { given = [], of = {}, first } = {}) {
-  test(name, { timeout: 120_000 }, async () => {
-    home.pages = {};
-    elsewhere.pages = {};
-    home.asked.length = 0;
-    forget();
-    settings({ serverUrl: home.origin, ...of });
-    await first?.();
-    const app = start(...given);
-    try {
-      if (!first) await at(app, '/');
-      await run(app);
-      assert.equal(app.complaints, '');
-    } catch (error) {
-      error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
-      throw error;
-    } finally {
-      await app.end();
-    }
-  });
-}
-/** The same computer under another name. */
-const named = (server) => server.origin.replace('127.0.0.1', 'localhost');
-const at = (app, path) =>
-  until(`the page ${path}`, () => app.js(`document.readyState === 'complete' && location.href === ${JSON.stringify(home.origin + path)}`));
-const question = (app) => until('a question', async () => (await app.look()).question);
+/** How a page speaks to the app, if it may. */
+const SPEAKS = WINDOWS ? 'chrome.webview' : 'webkit.messageHandlers.zekktris';
+/** Who stands in a frame. On Windows the browser doesn't tell the server's own frames from its page: they belong together. */
+const strangers = () => (WINDOWS ? [elsewhere] : [home, elsewhere]);
 
 // ── What a page gets ──
 
 app('the website finds the app, and the server knows it by its name', async (app) => {
   const names = await app.js('Object.keys(window.zekktris)');
   assert.equal(names.length, 10);
-  assert.match(home.asked[0].agent, /^Mozilla\/5\.0 \(Macintosh;.* Version\/\d+\.\d+ Safari\/[\d.]+ zekktris-desktop\/\d+\.\d+\.\d+$/);
+  const browser = WINDOWS ? /^Mozilla\/5\.0 \(Windows NT .* Chrome\/[\d.]+ Safari\/[\d.]+ Edg\/[\d.]+ / : /^Mozilla\/5\.0 \(Macintosh;.* Version\/\d+\.\d+ Safari\/[\d.]+ /;
+  assert.match(home.asked[0].agent, browser);
+  assert.match(home.asked[0].agent, / zekktris-desktop\/\d+\.\d+\.\d+$/);
   assert.deepEqual(await app.js('window.zekktris.getServer()'), { url: home.origin, host: home.origin.slice(7), isDefault: false });
   assert.equal(await app.js('window.zekktris.getOnScreen()'), true);
-  assert.equal(await app.js(`'PublicKeyCredential' in window || 'PushManager' in window`), false);
+  assert.equal(await app.js(`'PushManager' in window`), false);
+  // On a Mac only the system's own browser may use passkeys.
+  assert.equal(await app.js(`'PublicKeyCredential' in window`), WINDOWS);
 });
 
 app('a frame finds nothing of the app, whoever it belongs to, and nobody listens to it', async (app) => {
   const look = `<script>
     let sent = 'no way';
-    try { webkit.messageHandlers.zekktris.postMessage('{"ask":"servers"}'); sent = 'sent'; } catch {}
+    try { ${SPEAKS}.postMessage('{"ask":"servers"}'); sent = 'sent'; } catch {}
     parent.postMessage({ name: NAME, app: typeof window.zekktris, sent }, '*');
   </script>`;
   home.pages['/frame'] = (_, answer) => html(answer, look.replace('NAME', '"own"'));
@@ -116,10 +58,11 @@ app('a frame finds nothing of the app, whoever it belongs to, and nobody listens
 
 app('only the server\'s own page gets the microphone and the camera', async (app) => {
   const ask = `navigator.mediaDevices.getUserMedia({ audio: true, video: true }).then((s) => s.getTracks().map((t) => t.kind + ' ' + t.label).sort().join(), (e) => e.name)`;
-  assert.match(await app.js(ask), /^audio Mock audio device 1,video Mock video device 1$/);
+  const made_up = WINDOWS ? /^audio Fake [^,]+,video fake_device_0$/ : /^audio Mock audio device 1,video Mock video device 1$/;
+  assert.match(await app.js(ask), made_up);
   const page = `<script>${ask}.then((got) => parent.postMessage(got, '*'))</script>`;
-  for (const server of [home, elsewhere]) server.pages['/listens'] = (_, answer) => html(answer, page);
-  for (const server of [home, elsewhere]) {
+  for (const server of strangers()) {
+    server.pages['/listens'] = (_, answer) => html(answer, page);
     const got = await app.js(`new Promise((done) => {
       onmessage = (e) => done(e.data);
       document.body.append(Object.assign(document.createElement('iframe'), { allow: 'microphone *; camera *', src: '${server.origin}/listens' }));
@@ -148,7 +91,25 @@ app('a page can hand a key to a worker, as in an encrypted call', async (app) =>
 
 // ── Questions ──
 
-app('confirm, alert and prompt ask, and the page goes on with the answer', async (app) => {
+app('a sound plays before anybody has clicked, as when a call comes in', async (app) => {
+  // The head of a WAV file, and a fifth of a second of nothing.
+  const head = Buffer.from('524946466406000057415645666d74201000000001000100401f0000401f0000010008006461746140060000', 'hex');
+  const silence = `data:audio/wav;base64,${Buffer.concat([head, Buffer.alloc(1600, 128)]).toString('base64')}`;
+  // The page does it by itself: what the app runs in it counts as a click.
+  home.pages['/rings'] = (_, answer) => html(answer, `<script>
+    const sound = new AudioContext();
+    const late = new Promise((done) => setTimeout(done, 2000));
+    window.plays = Promise.all([
+      new Audio('${silence}').play().then(() => 'plays', (error) => error.name),
+      Promise.race([sound.resume(), late]).then(() => sound.state),
+    ]);
+  </script>`);
+  await app.js(`void (location.href = '/rings')`);
+  await at(app, '/rings');
+  assert.deepEqual(await app.js('window.plays'), ['plays', 'running']);
+});
+
+app('confirm and alert ask, and the page goes on with the answer', async (app) => {
   let answer = app.js(`confirm('Delete the event? This cannot be undone.')`);
   let [texts, buttons] = await question(app);
   assert.deepEqual(texts.sort(), ['Delete the event?', 'This cannot be undone.']);
@@ -165,8 +126,13 @@ app('confirm, alert and prompt ask, and the page goes on with the answer', async
   assert.deepEqual((await question(app))[1], ['OK']);
   await app.press('OK');
   assert.equal(await answer, null);
+  await until('no question any more', async () => !(await app.look()).question);
+});
 
-  answer = app.js(`prompt('A name?', 'Sam')`);
+app('prompt asks for a text, where there is a dialog for it', async (app) => {
+  let answer = app.js(`prompt('A name?', 'Sam')`);
+  // The website never asks for one, and Windows has no such dialog.
+  if (WINDOWS) return assert.equal(await answer, null);
   await question(app);
   await app.press('OK');
   assert.equal(await answer, 'Sam');
@@ -185,7 +151,7 @@ app('confirm, alert and prompt ask, and the page goes on with the answer', async
 });
 
 app('a frame can\'t ask anything in the name of the server', async (app) => {
-  for (const server of [home, elsewhere]) {
+  for (const server of strangers()) {
     server.pages['/asks'] = (_, answer) => html(answer, `<script>parent.postMessage([confirm('Your password?'), prompt('Your password?')], '*')</script>`);
     const got = await app.js(`new Promise((done) => {
       onmessage = (e) => done(e.data);
@@ -264,8 +230,9 @@ app('a file is saved with progress, and takes its place when it is whole', async
   assert.deepEqual(heard.at(-1), { id: heard[0].id, filename: 'report.bin', state: 'completed', received: SIZE, total: SIZE });
   const file = readFileSync(place);
   assert.ok(file.length === SIZE && file[0] === 0 && file[SIZE - 1] === 9);
-  // WebKit marks it as coming from the web, so macOS looks at it before it runs as a program.
-  assert.match(execFileSync('xattr', ['-p', 'com.apple.quarantine', place]).toString(), /^[0-9a-f]{3}[13579bdf];/);
+  // The engine marks it as coming from the web, so the system looks at it before it runs as a program.
+  if (WINDOWS) assert.match(readFileSync(`${place}:Zone.Identifier`, 'utf8'), /ZoneId=3/);
+  else assert.match(execFileSync('xattr', ['-p', 'com.apple.quarantine', place]).toString(), /^[0-9a-f]{3}[13579bdf];/);
   await until('no bar any more', () => app.orders.at(-1) === 'Bar(None)');
   assert.equal(await app.js('location.pathname'), '/');
 });
@@ -288,7 +255,7 @@ app('a file that breaks off, or that nobody wants, leaves nothing behind', async
   assert.equal((await app.js(save('/file'))).at(-1).state, 'interrupted');
   await app.place(null);
   assert.equal((await app.js(save('/file'))).at(-1).state, 'cancelled');
-  assert.deepEqual(readdirSync(scratch).filter((name) => name.includes('broken')), []);
+  assert.deepEqual(readdirSync(scratch).filter((name) => /broken|download/i.test(name)), []);
   assert.equal(await app.js('location.pathname'), '/');
 });
 
@@ -335,6 +302,20 @@ app('a script opens the browser only after a click', async (app) => {
   await app.click();
   await until('the browser', () => outside(app).length);
   assert.deepEqual(outside(app), ['https://example.com/clicked']);
+});
+
+app('what the app tells a page is no click', async (app) => {
+  home.pages['/waits'] = (_, answer) => html(answer, `<script>
+    window.told = 0;
+    addEventListener('zekktris-desktop', () => { window.told++; window.open('https://example.com/told'); });
+  </script>`);
+  await app.js(`void (location.href = '/waits')`);
+  await at(app, '/waits');
+  await app.do('close');
+  await app.do('reopen');
+  await until('the news', () => app.js('window.told === 2'));
+  await wait(300);
+  assert.deepEqual(outside(app), []);
 });
 
 app('a frame sends nobody anywhere, until somebody clicks in it', async (app) => {
@@ -413,13 +394,47 @@ app('a server that can\'t be reached is tried again until it is there', async (a
   await at(app, '/');
 }, { first: () => home.stop() });
 
+app('a port that no browser uses is named, and not an empty window', async (app) => {
+  const notice = () => app.js(`document.body.innerText.includes('127.0.0.1:10080') && document.body.innerText`);
+  const words = await until('the notice', notice);
+  assert.match(words, /port/);
+  assert.doesNotMatch(words, /by itself/);
+  await app.js(`void document.querySelector('a').click()`);
+  await wait(500);
+  assert.ok(await notice(), 'it stays');
+}, { of: { serverUrl: 'http://127.0.0.1:10080' }, first: () => {} });
+
+const says = (app, words) => until(`the notice ${words}`, () => app.js(`${words}.test(document.body.innerText)`));
+
+app('a server without https says so when it should have it', async (app) => {
+  await says(app, /No secure connection to 127\.0\.0\.1:/);
+}, { first: () => settings({ serverUrl: home.origin.replace('http:', 'https:') }) });
+
+let unproven;
+app('a server whose certificate nobody vouches for stays shut', async (app) => {
+  await says(app, /can't prove who it is/);
+  unproven.close();
+  assert.equal(unproven.asked, 0, 'it was told nothing');
+}, {
+  first: async () => {
+    const [key, cert] = ['key.pem', 'cert.pem'].map((name) => join(scratch, name));
+    execFileSync(WINDOWS ? 'openssl' : '/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+    unproven = createSecure({ key: readFileSync(key), cert: readFileSync(cert) }, (_, answer) => (unproven.asked++, html(answer, 'let in')));
+    unproven.asked = 0;
+    await new Promise((done) => unproven.listen(0, '127.0.0.1', done));
+    settings({ serverUrl: `https://127.0.0.1:${unproven.address().port}` });
+  },
+});
+
 app('"Try now" tries now', async (app) => {
   home.pages['/'] = (_, answer) => answer.writeHead(503).end();
   await app.js('void location.reload()');
-  await wait(500);
-  // The page from before is still there, so nothing is said.
-  assert.equal(await app.js('location.href'), `${home.origin}/`);
-  process.kill((await app.look()).process, 'SIGKILL');
+  // On a Mac the page from before is still there, so nothing is said.
+  if (!WINDOWS) {
+    await wait(500);
+    assert.equal(await app.js('location.href'), `${home.origin}/`);
+    process.kill((await app.look()).process, 'SIGKILL');
+  }
   await until('the notice', () => app.js(`location.href === 'about:blank' && /busy|503|answer/i.test(document.body.innerText)`));
   home.pages = {};
   await app.js(`document.querySelector('a').click()`);
@@ -436,19 +451,21 @@ app('a page whose process is gone comes back where it was, but not forever', asy
 });
 
 app('a page that hangs is loaded again after a while', async (app) => {
-  const stop = async () => {
-    const { process: page } = await app.look();
-    process.kill(page, 'SIGSTOP');
+  const { process: page } = await app.look();
+  const stop = async (ms) => {
+    // Node can't stop another program on Windows for a while, but a page can keep itself busy.
+    if (WINDOWS) await app.js(`void setTimeout(() => { for (const end = Date.now() + ${ms}; Date.now() < end; ); }, 100)`);
+    else process.kill(page, 'SIGSTOP');
+    await wait(200);
     await app.key('a');
-    return page;
   };
   // For a few seconds: nothing happens.
-  const page = await stop();
+  await stop(6_000);
   await wait(6_000);
-  process.kill(page, 'SIGCONT');
+  if (!WINDOWS) process.kill(page, 'SIGCONT');
   await app.js('1');
   const since = Date.now();
-  await stop();
+  await stop(600_000);
   await until('the end of it', () => app.saw('EndPage'), 60_000);
   assert.ok(Date.now() - since >= 45_000, `${Date.now() - since} ms`);
   await at(app, '/');
@@ -464,6 +481,8 @@ app('settings that were only half written are the built-in ones', async (app) =>
 
 // ── The server ──
 
+/** The same computer under another name. */
+const named = (server) => server.origin.replace('127.0.0.1', 'localhost');
 /** The server at home sends everybody to another address. */
 const moves = (to) => () => {
   home.pages['*'] = (request, answer) => answer.writeHead(302, { location: to() + request.url }).end();
@@ -503,7 +522,7 @@ app('another server can be chosen', async (app) => {
 
 // ── The window ──
 
-app('closing hides it, and a click in the Dock brings it back', async (app) => {
+app('closing hides it, and a click on its icon brings it back', async (app) => {
   await app.js(`(window.heard = [], window.zekktris.onOnScreenChange((is) => window.heard.push(is)))`);
   await app.do('close');
   await until('a hidden window', async () => !(await app.look()).visible);
@@ -540,5 +559,25 @@ app('what the website keeps is there after a new start', async (app) => {
     await again.js('localStorage.clear()');
   } finally {
     await again.end();
+  }
+});
+
+app('without a network the website is there as it was stored', async (app) => {
+  home.pages['/sw.js'] = (_, answer) =>
+    answer.writeHead(200, { 'content-type': 'text/javascript' }).end(`
+      oninstall = (e) => e.waitUntil(caches.open('shell').then((kept) => kept.add('/')));
+      onfetch = (e) => e.respondWith(fetch(e.request).catch(() => caches.match('/')));
+    `);
+  await app.js(`navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => true)`);
+  await app.end();
+  await home.stop();
+  const again = start();
+  try {
+    await until('the stored page', () => again.js(`location.href === '${home.origin}/' && document.querySelector('h1').innerText === '/'`));
+    assert.ok(!again.saw(/^Notice/));
+    await again.js(`navigator.serviceWorker.getRegistration().then((worker) => worker.unregister()).then(() => caches.delete('shell'))`);
+  } finally {
+    await again.end();
+    await home.listen();
   }
 });

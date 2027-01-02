@@ -13,7 +13,9 @@
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { settings, start, until, wait } from './app.mjs';
 
@@ -134,6 +136,7 @@ async function hangUp() {
   await until('the end of the call', async () => (await inIt()).length === 0);
 }
 
+const scratch = mkdtempSync(join(tmpdir(), 'zk-call-'));
 let app, browser, other, chat;
 before(async () => {
   chat = await encryptedChat();
@@ -146,6 +149,7 @@ after(async () => {
   await hangUp().catch(() => {});
   await app?.end();
   await browser?.close();
+  rmSync(scratch, { recursive: true });
 });
 
 test('whoever signed in once stays signed in after a new start', { timeout: 90_000 }, async () => {
@@ -168,8 +172,30 @@ test('both open their encrypted chat', { timeout: 120_000 }, async () => {
     await wait(500);
     await until('the chat', () => js(page, `/${chat.id}/.test(location.pathname) && !!document.querySelector('textarea, [contenteditable=true]')`));
   }
+  // Otherwise there is no room for a message.
+  await app.size(1200, 800);
   await wait(1_000);
   await hangUp();
+});
+
+test('a file is chosen, sent and saved, and a question comes before its end', { timeout: 60_000 }, async () => {
+  const name = `note ${Date.now()}.txt`, sent = join(scratch, name), saved = join(scratch, 'saved.txt');
+  const inChat = (page) => js(page, `document.body.innerText.includes(${JSON.stringify(name)})`);
+  writeFileSync(sent, 'written by the test');
+  await app.files([sent]);
+  await click(app, 'choosing a file', '/^attach$/i');
+  await until('the chosen file', () => inChat(app));
+  await click(app, 'sending it', '/^send message$/i');
+  await until('the file on the other side', () => inChat(other));
+  await app.place(saved);
+  await click(app, 'the file', `/${name}/`);
+  await until('the saved file', () => readFileSync(saved, 'utf8') === 'written by the test');
+  // The buttons of a message are only to be seen while the mouse is over it. The page waits in this click.
+  const clicked = js(app, `[...document.querySelectorAll('[aria-label="Delete message"]')].at(-1).click()`);
+  assert.deepEqual((await until('the question', async () => (await app.look()).question))[0], ['Delete this message?']);
+  await app.press('OK');
+  await clicked;
+  for (const page of [app, other]) await until('the file to go', async () => !(await inChat(page)));
 });
 
 test('the call is taken, and both hear each other', { timeout: 90_000 }, async () => {

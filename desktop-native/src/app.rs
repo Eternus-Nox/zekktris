@@ -5,7 +5,7 @@
 //! There are no timers to stop again: `wake_at` says when `Event::Time` is due, by what the state is at that moment.
 
 use crate::bridge::{Ask, Icons, Moved, ServerAsk, Word};
-use crate::config::{self, Bounds, Screen, Settings};
+use crate::config::{self, Bounds, Screen, Settings, ZOOM};
 use crate::downloads::{self, Bar, File, TELL_EVERY};
 use crate::notice::{self, Why};
 use crate::{Ms, server, title, trust};
@@ -63,6 +63,23 @@ pub enum FromPage {
     Silent(bool),
     /// Its process is gone.
     Ended,
+    Pressed(Key),
+    /// Something in the page, like a video, wants the whole screen, or no more.
+    FullScreen(bool),
+}
+
+/// What somebody does with a key, whichever page is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Reload,
+    /// The window fills the screen, or no more.
+    FullScreen,
+    Close,
+    Minimize,
+    Larger,
+    Smaller,
+    /// The normal size again.
+    Normal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +103,11 @@ pub enum Do {
     EndPage,
     Show,
     Hide,
+    Minimize,
+    /// The window fills the screen, without a frame, or is as before.
+    FullScreen(bool),
+    /// How much larger than normal the page is.
+    Zoom(f64),
     /// Hands an address to the browser or the mail program.
     Outside(String),
     /// Opens the window in which somebody chooses a server, or brings it to the front.
@@ -116,6 +138,8 @@ const TWICE: Ms = 30_000;
 const HANGS: Ms = 45_000;
 /// The window's place is written down once it has stood still for this long.
 const SETTLED: Ms = 1_000;
+/// What one press of a key adds to `Settings::zoom`.
+const LARGER: f64 = 0.5;
 
 #[derive(Debug, PartialEq)]
 enum Shows {
@@ -164,11 +188,19 @@ pub struct State {
     ended_at: Option<Ms>,
     unread: u32,
     on_screen: bool,
+    full_screen: FullScreen,
     idle: bool,
     downloads: BTreeMap<u64, Download>,
     look_at: Option<Ms>,
     server_window: ServerWindow,
     save_at: Option<Ms>,
+}
+
+/// Who wants the window to fill the screen. When a video ends, a window that filled it before still does.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct FullScreen {
+    person: bool,
+    page: bool,
 }
 
 impl State {
@@ -185,6 +217,7 @@ impl State {
             ended_at: None,
             unread: 0,
             on_screen: false,
+            full_screen: FullScreen::default(),
             idle: false,
             downloads: BTreeMap::new(),
             look_at: None,
@@ -321,7 +354,36 @@ impl State {
                 vec![]
             }
             FromPage::Ended => self.ended(now),
+            FromPage::Pressed(key) => self.pressed(key, now),
+            FromPage::FullScreen(page) => self.fill_the_screen(FullScreen { page, ..self.full_screen }),
         }
+    }
+
+    fn pressed(&mut self, key: Key, now: Ms) -> Vec<Do> {
+        match key {
+            Key::Reload if self.shows == Shows::Website => vec![Do::Reload],
+            Key::Reload => vec![self.open()],
+            // What the page fills the screen with has a way back of its own: Esc.
+            Key::FullScreen if self.full_screen.page => vec![],
+            Key::FullScreen => self.fill_the_screen(FullScreen { person: !self.full_screen.person, page: false }),
+            Key::Close => self.window(Window::CloseAsked, now),
+            Key::Minimize => vec![Do::Minimize],
+            Key::Larger => self.zoom(self.settings.zoom + LARGER, now),
+            Key::Smaller => self.zoom(self.settings.zoom - LARGER, now),
+            Key::Normal => self.zoom(0.0, now),
+        }
+    }
+
+    fn zoom(&mut self, zoom: f64, now: Ms) -> Vec<Do> {
+        self.settings.zoom = zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        self.save_at = Some(now + SETTLED);
+        vec![Do::Zoom(self.settings.zoom_factor())]
+    }
+
+    fn fill_the_screen(&mut self, wanted: FullScreen) -> Vec<Do> {
+        let fills = |it: FullScreen| it.person || it.page;
+        let before = mem::replace(&mut self.full_screen, wanted);
+        if fills(before) == fills(wanted) { vec![] } else { vec![Do::FullScreen(fills(wanted))] }
     }
 
     fn asked(&mut self, ask: Ask) -> Vec<Do> {
@@ -353,10 +415,11 @@ impl State {
 
     fn failed(&mut self, why: Why, address: &str, now: Ms) -> Vec<Do> {
         let (tries, same) = match &self.shows {
-            Shows::Notice { why: before, tries, .. } => (tries + 1, *before == why),
+            // Where an empty page came, the notice from before is gone.
+            Shows::Notice { why: before, tries, .. } => (tries + 1, *before == why && why != Why::Refused),
             _ => (0, false),
         };
-        let again_at = Some(now + AGAIN[tries.min(AGAIN.len() - 1)]);
+        let again_at = why.goes_away().then(|| now + AGAIN[tries.min(AGAIN.len() - 1)]);
         self.shows = Shows::Notice { why, tries, again_at };
         self.in_call = false;
         if trust::same_origin(address, self.settings.server()) {
@@ -372,12 +435,14 @@ impl State {
         self.in_call = false;
         self.waits = 0;
         self.silent_since = None;
-        match before {
+        let mut todo = self.fill_the_screen(FullScreen { page: false, ..self.full_screen });
+        todo.extend(match before {
             _ if twice => self.failed(Why::Stopped, &self.address.clone(), now),
             // The engine still knows where it was.
             Shows::Website => vec![Do::Reload],
             _ => vec![self.open()],
-        }
+        });
+        todo
     }
 
     fn download(&mut self, id: u64, step: Step, now: Ms) -> Vec<Do> {
@@ -523,7 +588,7 @@ mod tests {
     use crate::config::{Point, Size};
 
     const SERVER: &str = "https://chat.example.com";
-    const SCREEN: Screen = Screen { at: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } };
+    const SCREEN: Screen = Screen { at: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 }, scale: 1.0 };
 
     fn settings() -> Settings {
         let mut settings = Settings::default();
@@ -671,6 +736,50 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_for_the_window_do_what_the_mouse_does() {
+        let mut app = running();
+        let press = |app: &mut State, key| app.step(says(FromPage::Pressed(key)), 0);
+        assert_eq!(press(&mut app, Key::Close), [Do::Hide]);
+        assert_eq!(press(&mut app, Key::Minimize), [Do::Minimize]);
+        assert_eq!(press(&mut app, Key::Reload), [Do::Reload]);
+        // Without a page there is nothing to load again.
+        app.step(fails(Why::Offline), 0);
+        assert_eq!(press(&mut app, Key::Reload), [open("/")]);
+    }
+
+    #[test]
+    fn the_zoom_keys_go_in_half_steps_to_an_end_and_are_remembered() {
+        let mut app = running();
+        let mut press = |key| {
+            let todo = app.step(says(FromPage::Pressed(key)), 0);
+            assert_eq!(todo, [Do::Zoom(app.settings.zoom_factor())]);
+            assert_eq!(app.wake_at(), Some(1_000));
+            app.settings.zoom
+        };
+        assert_eq!([press(Key::Larger), press(Key::Larger), press(Key::Smaller), press(Key::Normal)], [0.5, 1.0, 0.5, 0.0]);
+        assert_eq!((0..20).map(|_| press(Key::Larger)).last(), Some(5.0));
+        assert_eq!((0..20).map(|_| press(Key::Smaller)).last(), Some(-3.0));
+    }
+
+    #[test]
+    fn a_video_gives_the_screen_back_as_it_was() {
+        let mut app = running();
+        let video = |app: &mut State, fills| app.step(says(FromPage::FullScreen(fills)), 0);
+        let press = |app: &mut State| app.step(says(FromPage::Pressed(Key::FullScreen)), 0);
+        assert_eq!(video(&mut app, true), [Do::FullScreen(true)]);
+        // Only the page knows how to end it.
+        assert_eq!(press(&mut app), []);
+        assert_eq!(video(&mut app, false), [Do::FullScreen(false)]);
+        assert_eq!(press(&mut app), [Do::FullScreen(true)]);
+        assert_eq!(video(&mut app, true), []);
+        assert_eq!(video(&mut app, false), []);
+        assert_eq!(press(&mut app), [Do::FullScreen(false)]);
+        // A page that dies gives it back as well.
+        video(&mut app, true);
+        assert_eq!(app.step(says(FromPage::Ended), 0), [Do::FullScreen(false), Do::Reload]);
+    }
+
+    #[test]
     fn nothing_is_told_to_a_page_that_isnt_the_website() {
         let mut app = State::new(settings(), Start::default());
         app.step(Event::Ready(vec![SCREEN]), 0);
@@ -719,6 +828,17 @@ mod tests {
         assert_eq!(app.step(fails(Why::Busy(502)), now).len(), 1);
         app.step(says(FromPage::Opened), now);
         assert_eq!(app.wake_at(), None);
+    }
+
+    #[test]
+    fn where_an_empty_page_comes_it_doesnt_try_again_but_says_so_each_time() {
+        let mut app = State::new(settings(), Start::default());
+        app.step(Event::Ready(vec![SCREEN]), 0);
+        for _ in 0..2 {
+            let todo = app.step(says(FromPage::Failed { why: Why::Refused, address: "about:blank".into() }), 0);
+            assert_eq!(todo, [Do::Notice(notice::page(Why::Refused, &format!("{SERVER}/"), SERVER))]);
+            assert_eq!(app.wake_at(), None);
+        }
     }
 
     #[test]

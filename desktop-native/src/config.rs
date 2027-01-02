@@ -34,11 +34,14 @@ pub struct Bounds {
     pub size: Size,
 }
 
-/// A screen, in the same units as the window.
+/// The part of a screen that a window can fill.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Screen {
     pub at: Point,
     pub size: Size,
+    /// How many units of a place one unit of a size takes. Windows counts places in dots, over all screens, and a size
+    /// means another number of dots on each of them. On the Mac both are the same.
+    pub scale: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,9 +163,10 @@ pub fn place(bounds: Bounds, screens: &[Screen]) -> Bounds {
 }
 
 fn reachable(at: Point, width: f64, screen: &Screen) -> bool {
-    let (right, below) = (screen.at.x + screen.size.width, screen.at.y + screen.size.height);
-    let wide = (at.x + width).min(right) - at.x.max(screen.at.x);
-    wide >= REACHABLE.width && at.y >= screen.at.y && at.y + REACHABLE.height <= below
+    let long = |size: f64| size * screen.scale;
+    let (right, below) = (screen.at.x + long(screen.size.width), screen.at.y + long(screen.size.height));
+    let wide = (at.x + long(width)).min(right) - at.x.max(screen.at.x);
+    wide >= long(REACHABLE.width) && at.y >= screen.at.y && at.y + long(REACHABLE.height) <= below
 }
 
 #[cfg(test)]
@@ -243,8 +247,8 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
-    const LAPTOP: Screen = Screen { at: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 } };
-    const LEFT: Screen = Screen { at: Point { x: -1920.0, y: -100.0 }, size: Size { width: 1920.0, height: 1080.0 } };
+    const LAPTOP: Screen = Screen { at: Point { x: 0.0, y: 0.0 }, size: Size { width: 1440.0, height: 900.0 }, scale: 1.0 };
+    const LEFT: Screen = Screen { at: Point { x: -1920.0, y: -100.0 }, size: Size { width: 1920.0, height: 1080.0 }, scale: 1.0 };
 
     #[test]
     fn the_window_opens_where_it_was() {
@@ -275,6 +279,21 @@ mod tests {
     fn the_window_is_never_larger_than_the_screen() {
         let placed = place(bounds(0.0, 0.0, 3000.0, 2000.0), &[LAPTOP]);
         assert_eq!(placed, bounds(0.0, 0.0, 1440.0, 900.0));
+    }
+
+    #[test]
+    fn where_places_are_counted_in_dots_a_screen_reaches_as_far_as_its_dots() {
+        // 2880 x 1800 dots, shown twice as large, and beside it a plain one.
+        let fine = Screen { scale: 2.0, ..LAPTOP };
+        let plain = Screen { at: Point { x: 2880.0, y: 0.0 }, ..LAPTOP };
+        for at in [bounds(2000.0, 1700.0, 1280.0, 800.0), bounds(4000.0, 800.0, 1280.0, 800.0)] {
+            assert_eq!(place(at, &[fine, plain]), at);
+        }
+        // 20 dots of it are too few to take it with the mouse, and so are 200.
+        for x in [2860.0, 2680.0] {
+            assert_eq!(place(bounds(x, 0.0, 1280.0, 800.0), &[fine]).at, None);
+        }
+        assert_eq!(place(bounds(0.0, 0.0, 3000.0, 2000.0), &[fine]).size, LAPTOP.size);
     }
 
     #[test]

@@ -24,6 +24,7 @@ jobs:
     env:
       RUST: 1.100.1
       SEEN: ${{ github.workspace }}\seen
+      ZK_SEEN: ${{ github.workspace }}\seen
     steps:
       - name: Get the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,10 +46,9 @@ jobs:
             "Chrome $((Get-Item "$env:ProgramFiles\Google\Chrome\Application\chrome.exe").VersionInfo.ProductVersion)"
             "Node $(node --version)"
           } *>&1 | Tee-Object "$env:SEEN\computer.txt"
-          $all = [System.Windows.Forms.SystemInformation]::VirtualScreen
-          $picture = New-Object System.Drawing.Bitmap $all.Width, $all.Height
-          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($all.Location, [System.Drawing.Point]::Empty, $all.Size)
-          $picture.Save("$env:SEEN\screen.png")
+          tests\screen.ps1 "$env:SEEN\before.png"
+          # The window of the program that runs all this covers most of the screen.
+          (New-Object -ComObject Shell.Application).MinimizeAll()
 
       - name: Get Rust
         run: |
@@ -56,7 +56,7 @@ jobs:
           rustup default $env:RUST
 
       - name: Take out what an earlier run has built
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~\.cargo\registry
@@ -65,11 +65,55 @@ jobs:
           restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
 
       - name: Tests without a window
-        run: cargo test --lib --locked
+        run: cargo test --locked
 
       - name: Tests of the start script
         if: always()
         run: node --test tests/page.test.mjs
+
+      - name: Build the app for the tests
+        if: always()
+        run: cargo build --locked --features stand-in
+
+      - name: Try the window against a made-up server
+        if: always()
+        run: node --test tests/window.mjs
+
+      - name: Try what only Windows has
+        if: always()
+        run: node --test tests/windows.mjs
+
+      - name: Build the app as people get it
+        if: always()
+        run: cargo build --release --locked
+
+      - name: Keep what was built
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target
+          key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
+
+      - name: Look at what it needs
+        if: always()
+        run: |
+          $exe = Get-Item target\release\zekktris-desktop.exe
+          "$($exe.Length) bytes"
+          Add-Type -AssemblyName System.Drawing
+          [System.Drawing.Icon]::ExtractAssociatedIcon($exe.FullName).ToBitmap().Save("$env:SEEN\icon.png")
+          $visual = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $visual -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+          $asks = & $dumpbin /nologo /dependents $exe.FullName | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ -like '*.dll' }
+          $asks | Tee-Object "$env:SEEN\dlls.txt"
+          # The C library of Visual Studio, and the part that finds the web view: both are in the program itself.
+          $lacks = $asks -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt|webview2)'
+          if ($lacks) { throw "a fresh Windows has no $lacks" }
+
+      - name: Try the app as people get it
+        if: always()
+        run: node --test tests/built.mjs
 
       - name: Keep what was seen
         if: always()

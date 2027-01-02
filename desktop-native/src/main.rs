@@ -1,6 +1,9 @@
 //! Zekktris for the desktop: a window around the website of one server. This file starts the program and passes on what
 //! happens. What to do then stands in `app.rs`, and `program.rs` carries it out.
 
+// Otherwise Windows opens a black window for what is printed.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod engine;
 mod program;
 #[cfg(feature = "stand-in")]
@@ -28,9 +31,9 @@ fn main() {
     let start = Start { hidden: is_given("--hidden"), link };
 
     let folder = system::data_folder();
-    let Some(place) = once::first(&folder, is_given(AGAIN)) else {
+    let Some(mut place) = once::first::<system::Door>(&folder, is_given(AGAIN)) else {
         // If the other one is just ending, nobody hears this any more.
-        let _ = once::hand_over(&folder, start.link.as_deref());
+        let _ = once::hand_over::<system::Door>(&folder, start.link.as_deref());
         return;
     };
     let mut events = EventLoopBuilder::<Told>::with_user_event().build();

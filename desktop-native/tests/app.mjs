@@ -1,11 +1,15 @@
-// The app from tests/build.sh, driven by a script: `const app = start()`.
-import { spawn } from 'node:child_process';
+// The app, driven by a script: `const app = start()`. On the Mac it is the one from tests/build.sh, on Windows the one from
+// `cargo build --features stand-in`.
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
-const PROGRAM = new URL('../target/Test.app/Contents/MacOS/zekktris-desktop', import.meta.url).pathname;
-const FOLDER = `${homedir()}/Library/Application Support/test.zekktris.desktop`;
+export const WINDOWS = process.platform === 'win32';
+const here = (path) => fileURLToPath(new URL(path, import.meta.url));
+export const PROGRAM = here(WINDOWS ? '../target/debug/zekktris-desktop.exe' : '../target/Test.app/Contents/MacOS/zekktris-desktop');
+const FOLDER = `${WINDOWS ? process.env.LOCALAPPDATA : `${homedir()}/Library/Application Support`}/test.zekktris.desktop`;
 const SETTINGS = `${FOLDER}/zekktris-desktop.json`;
 // The app works without the keychain. If WebKit still wanted to use it, macOS would ask whoever sits at this Mac.
 const WITHOUT_KEYCHAIN = '(version 1)(allow default)(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))';
@@ -27,10 +31,19 @@ export function settings(of) {
   writeFileSync(SETTINGS, typeof of === 'string' ? of : JSON.stringify(of));
 }
 export const written = () => JSON.parse(readFileSync(SETTINGS, 'utf8'));
-export const forget = () => rmSync(FOLDER, { recursive: true, force: true });
+/** On Windows the browser lets go of its files a moment after the app has ended. */
+export const forget = () => rmSync(FOLDER, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+
+/** What is on the screen of a computer that runs tests only. `ZK_SEEN` is the folder for it. */
+export function screen(name) {
+  if (!WINDOWS || !process.env.ZK_SEEN) return;
+  const file = `${process.env.ZK_SEEN}/${name.replace(/[^a-z0-9]+/gi, '-').slice(0, 60)}.png`;
+  execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('screen.ps1'), file]);
+}
 
 export function start(...given) {
-  const program = spawn('/usr/bin/sandbox-exec', ['-p', WITHOUT_KEYCHAIN, PROGRAM, ...given], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const [command, ...before] = WINDOWS ? [PROGRAM] : ['/usr/bin/sandbox-exec', '-p', WITHOUT_KEYCHAIN, PROGRAM];
+  const program = spawn(command, [...before, ...given], { stdio: ['pipe', 'pipe', 'pipe'] });
   const waiting = new Map();
   const app = { program, orders: [], complaints: '', ended: false };
   let last = 0;
@@ -72,6 +85,9 @@ export function start(...given) {
   /** A real click and a real key, unlike what a script in the page can make up. */
   app.click = (x = 60, y = 30) => tell({ click: [x, y] });
   app.key = (letter) => tell({ key: letter });
+  app.rightClick = (x = 60, y = 30) => tell({ click: [x, y], right: true });
+  /** The page gets the room of a real window. Only a corner of it is on the screen. */
+  app.size = (width, height, where) => tell({ size: [width, height], in: where });
   /** What somebody will choose when they are asked next. `null`: they change their mind. */
   app.files = (files) => tell({ files });
   app.place = (place) => tell({ place });

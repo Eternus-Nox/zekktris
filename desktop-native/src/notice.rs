@@ -17,8 +17,17 @@ pub enum Why {
     Busy(u16),
     /// The page's process ended, and then ended again.
     Stopped,
+    /// An empty page came. That happens at the few ports that no browser uses for web pages.
+    Refused,
     /// Anything else, with the engine's own number for it.
     Other(i64),
+}
+
+impl Why {
+    /// Whether trying again can help.
+    pub fn goes_away(self) -> bool {
+        self != Why::Refused
+    }
 }
 
 fn words(why: Why, host: &str) -> (String, String) {
@@ -40,6 +49,10 @@ fn words(why: Why, host: &str) -> (String, String) {
             (format!("{host} isn't ready"), format!("It answers with error {status}. It may be starting again."))
         }
         Why::Stopped => ("Zekktris stopped working".into(), "This page ended unexpectedly, twice in a short time.".into()),
+        Why::Refused => (
+            format!("Can't open {host}"),
+            "No browser shows web pages at this port, so Zekktris can't either. The server's owner can choose another one.".into(),
+        ),
         Why::Other(number) => (format!("Can't open {host}"), format!("The connection failed with error {number}.")),
     }
 }
@@ -51,6 +64,7 @@ pub fn page(why: Why, address: &str, server: &str) -> String {
         .replace("{title}", &escaped(&title))
         .replace("{text}", &escaped(&text))
         .replace("{address}", &escaped(address))
+        .replace("{again}", if why.goes_away() { "Zekktris also tries again by itself." } else { "" })
 }
 
 fn escaped(text: &str) -> String {
@@ -77,9 +91,12 @@ mod tests {
         let page = page(Why::Unreachable, "https://chat.example.com/channels/1", SERVER);
         assert!(page.contains("<h1>Can't reach chat.example.com</h1>"));
         assert!(page.contains(r#"<a href="https://chat.example.com/channels/1">"#));
-        for why in [Why::Offline, Why::NotHttps, Why::Certificate, Why::Busy(502), Why::Stopped, Why::Other(-1)] {
+        for why in [Why::Offline, Why::NotHttps, Why::Certificate, Why::Busy(502), Why::Stopped, Why::Refused, Why::Other(-1)] {
             let page = super::page(why, SERVER, SERVER);
-            assert!(!page.contains("{title}") && !page.contains("{text}") && !page.contains("{address}"), "{why:?}");
+            for left in ["{title}", "{text}", "{address}", "{again}"] {
+                assert!(!page.contains(left), "{why:?} {left}");
+            }
+            assert_eq!(page.contains("by itself"), why != Why::Refused);
         }
         assert!(super::page(Why::Busy(502), SERVER, SERVER).contains("error 502"));
     }

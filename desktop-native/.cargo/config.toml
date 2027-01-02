@@ -1,0 +1,3 @@
+# The exe for Windows brings the C library along: on a fresh computer that may be missing.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -21,9 +21,12 @@ pub fn only_in_tests() {
     }
 }
 
-/// A test talks to nobody but this computer.
+/// A test talks to nobody but this computer. `ZK_HERE` is the address it has in its network, as a server at home would.
 pub fn is_here(address: &str) -> bool {
-    ["http://127.0.0.1:", "http://localhost:"].iter().any(|here| address.starts_with(here))
+    let rest = address.trim_start_matches("https://").trim_start_matches("http://");
+    let own = env::var("ZK_HERE").ok();
+    let names = ["127.0.0.1", "localhost"].into_iter().chain(own.as_deref());
+    names.filter_map(|name| rest.strip_prefix(name)).any(|rest| rest.starts_with(':'))
 }
 
 pub fn open_door(tell: EventLoopProxy<Told>) {
@@ -36,22 +39,39 @@ pub fn open_door(tell: EventLoopProxy<Told>) {
     });
 }
 
-/// A window that is shown is as small as a stamp. One that starts hidden keeps its size.
+/// What somebody at this Mac could see of the window.
+const STAMP: (f64, f64) = (120.0, 60.0);
+
+/// A window that is shown is as small as a stamp. One that starts hidden keeps its size, and so does every one on
+/// Windows: there the tests run on a computer that nobody uses.
 pub fn unseen(window: &Window) {
     system::stand_in::believe_in_front(window);
-    if env::args().any(|a| a == "--hidden") {
+    if cfg!(windows) || env::args().any(|a| a == "--hidden") {
         return;
     }
     window.set_min_inner_size(None::<LogicalSize<f64>>);
     window.set_decorations(false);
     window.set_always_on_top(true);
-    window.set_inner_size(LogicalSize::new(120.0, 60.0));
+    window.set_inner_size(LogicalSize::new(STAMP.0, STAMP.1));
     window.set_outer_position(LogicalPosition::new(0.0, 760.0));
 }
 
+/// As large as somebody would have it, but only its upper right corner is on the screen: the lower left one of that.
+fn grow(window: &Window, width: f64, height: f64) {
+    let edge = window.primary_monitor().map_or(820.0, |screen| screen.size().to_logical::<f64>(screen.scale_factor()).height);
+    window.set_inner_size(LogicalSize::new(width, height));
+    if cfg!(not(windows)) {
+        window.set_outer_position(LogicalPosition::new(STAMP.0 - width, edge - STAMP.1));
+    }
+}
+
 pub fn saw(order: &Do) {
-    let order: String = format!("{order:?}").chars().take(300).collect();
-    say(json!({ "order": order }));
+    note(format!("{order:?}"));
+}
+
+/// For the script, like an order.
+pub fn note(what: String) {
+    say(json!({ "order": what.chars().take(300).collect::<String>() }));
 }
 
 fn say(what: Value) {
@@ -59,11 +79,14 @@ fn say(what: Value) {
 }
 
 thread_local! {
+    #[cfg(not(windows))]
     static NEXT_FILES: RefCell<Option<Option<Vec<PathBuf>>>> = const { RefCell::new(None) };
     static NEXT_PLACE: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
 }
 
-/// The files somebody will have chosen when the page asks. `Some(None)`: they changed their mind.
+/// The files somebody will have chosen when the page asks. `Some(None)`: they changed their mind. On Windows the dialog
+/// belongs to the browser, so somebody has to fill it in.
+#[cfg(not(windows))]
 pub fn next_files() -> Option<Option<Vec<PathBuf>>> {
     NEXT_FILES.take()
 }
@@ -87,7 +110,10 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     let (main, servers) = program.parts();
     let Some(main) = main else { return say(json!({ "id": id, "bad": "there is no window yet" })) };
     system::stand_in::say_in_front(&main.window);
-    main.page.focus();
+    // On Windows that took the keyboard along, and a question may have it by now.
+    if cfg!(not(windows)) {
+        main.page.focus();
+    }
 
     if let Some(script) = text("js") {
         return match servers {
@@ -112,7 +138,11 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     } else if let Some(what) = text("write") {
         json!(system::stand_in::write(&main.window, what))
     } else if let Some([x, y]) = said["click"].as_array().map(Vec::as_slice) {
-        system::stand_in::click(&main.window, x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
+        let at = (x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
+        #[cfg(windows)]
+        system::stand_in::click(&main.window, at.0, at.1, said["right"] == true);
+        #[cfg(not(windows))]
+        system::stand_in::click(&main.window, at.0, at.1);
         json!(true)
     } else if let Some(letter) = text("key") {
         system::stand_in::key(&main.window, letter);
@@ -120,7 +150,14 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     } else if let Some(link) = text("link") {
         system::stand_in::link(link);
         json!(true)
+    } else if let Some([width, height]) = said["size"].as_array().map(Vec::as_slice) {
+        let which = servers.filter(|_| said["in"] == "servers").map_or(&main.window, |servers| &servers.window);
+        grow(which, width.as_f64().unwrap_or(STAMP.0), height.as_f64().unwrap_or(STAMP.1));
+        json!(true)
     } else if let Some(files) = said.get("files") {
+        #[cfg(windows)]
+        system::stand_in::choose(&main.window, paths(files));
+        #[cfg(not(windows))]
         NEXT_FILES.set(Some(paths(files)));
         json!(true)
     } else if let Some(place) = said.get("place") {
@@ -155,13 +192,12 @@ fn look(program: &Program) -> Value {
     let (main, servers) = program.parts();
     let Some(main) = main else { return json!(null) };
     let window = &main.window;
-    let at = window.outer_position().map(|at| at.to_logical::<f64>(window.scale_factor()));
-    let size = system::inner_size(window);
+    let (at, size) = (system::place_of(window), system::inner_size(window));
     json!({
         "visible": window.is_visible(),
         "minimized": window.is_minimized(),
         "maximized": window.is_maximized(),
-        "at": at.ok().map(|at| [at.x, at.y]),
+        "at": at.map(|at| [at.x, at.y]),
         "size": [size.width, size.height],
         // None while the screens are asleep.
         "screens": window.available_monitors().count(),

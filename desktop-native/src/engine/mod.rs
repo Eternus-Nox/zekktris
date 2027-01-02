@@ -22,3 +22,7 @@ pub trait Page {
 mod webkit;
 #[cfg(target_os = "macos")]
 pub use webkit::{ServerPage, Website};
+#[cfg(windows)]
+mod webview2;
+#[cfg(windows)]
+pub use webview2::{ServerPage, Website};

@@ -8,7 +8,7 @@ use super::Page;
 use crate::system;
 use block2::DynBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{
@@ -61,7 +61,6 @@ impl Website {
             .with_initialization_script(bridge::start_script(server, &ENGINE))
             .with_document_title_changed_handler(move |title| titled(FromPage::Title(title)))
             .with_background_color(BACKGROUND)
-            .with_autoplay(true)
             .with_allow_link_preview(false)
             .with_focused(false)
             .with_devtools(devtools)
@@ -94,8 +93,16 @@ impl Page for Website {
     }
 
     fn run(&self, script: &str) {
-        // SAFETY: nobody waits for an answer. wry's own way would: for a page that its own delegate reported.
-        unsafe { self.view.webview().evaluateJavaScript_completionHandler(&NSString::from_str(script), None) };
+        let (web, script) = (self.view.webview(), NSString::from_str(script));
+        // What an app runs in a page counts there as a click of the person, and a click may open the browser.
+        if web.respondsToSelector(sel!(_evaluateJavaScriptWithoutUserGesture:completionHandler:)) {
+            let nobody_waits: Option<&DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>> = None;
+            // SAFETY: WebKit has the method. It takes a text, and a block or nil.
+            unsafe { msg_send![&*web, _evaluateJavaScriptWithoutUserGesture: &*script, completionHandler: nobody_waits] }
+        } else {
+            // SAFETY: nobody waits for an answer here either.
+            unsafe { web.evaluateJavaScript_completionHandler(&script, None) }
+        }
     }
 
     fn zoom(&self, factor: f64) {
@@ -252,8 +259,12 @@ define_class!(
             let address = unsafe { view.URL() }.and_then(|url| text(&url)).unwrap_or_default();
             let at_home = trust::same_origin(&address, &self.ivars().server);
             self.ivars().at_home.set(at_home);
+            let notice = self.ivars().notice.take();
             if at_home {
                 self.tell(FromPage::Opened);
+            } else if !notice {
+                // Nothing failed, says WebKit, but this isn't what was asked for.
+                self.tell(FromPage::Failed { why: Why::Refused, address });
             }
         }
 
@@ -413,7 +424,7 @@ impl Guard {
             Some(frame) if is_main(&frame) => Place::Window,
             Some(_) => Place::Frame,
         };
-        if place == Place::Window && address == "about:blank" && self.ivars().notice.take() {
+        if place == Place::Window && address == "about:blank" && self.ivars().notice.get() {
             return WKNavigationActionPolicy::Allow;
         }
         match trust::way(&address, place, save, &self.ivars().server, self.ivars().at_home.get()) {
@@ -618,7 +629,6 @@ impl ServerPage {
 mod stand_in {
     use super::*;
     use block2::RcBlock;
-    use objc2::runtime::AnyObject;
     use objc2_app_kit::NSImage;
     use serde_json::{Value, json};
 

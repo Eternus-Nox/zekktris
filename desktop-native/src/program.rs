@@ -3,13 +3,12 @@
 use crate::engine::{Page, ServerPage, Website};
 use crate::{NAME, system};
 use std::{path::PathBuf, thread, time::Duration, time::Instant};
-use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::dpi::LogicalSize;
 use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget};
-use tao::monitor::MonitorHandle;
-use tao::window::{ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
+use tao::window::{Fullscreen, ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
 use zekktris_desktop::app::{Do, Event, State, Window as Seen};
 use zekktris_desktop::bridge::{Moved, ServerAsk};
-use zekktris_desktop::config::{self, Bounds, Point, SMALLEST, Screen, Size};
+use zekktris_desktop::config::{self, Bounds, SMALLEST};
 use zekktris_desktop::downloads::Bar;
 use zekktris_desktop::{Ms, server};
 
@@ -61,7 +60,7 @@ impl Program {
     }
 
     pub fn begin(&mut self, target: &Target) {
-        self.step(Event::Ready(screens(target.available_monitors())), target);
+        self.step(Event::Ready(target.available_monitors().map(system::screen).collect()), target);
     }
 
     pub fn step(&mut self, event: Event, target: &Target) {
@@ -121,6 +120,9 @@ impl Program {
             Do::LookAtDownloads => self.page(Page::look_at_downloads),
             Do::Show => self.show(),
             Do::Hide => self.hide(),
+            Do::Minimize => self.window(|window| window.set_minimized(true)),
+            Do::FullScreen(fills) => self.window(|window| window.set_fullscreen(fills.then_some(Fullscreen::Borderless(None)))),
+            Do::Zoom(factor) => self.page(|page| page.zoom(factor)),
             Do::Outside(address) => system::open_outside(&address),
             Do::ServerWindow(moved) => self.show_servers(moved.as_ref(), target),
             Do::CloseServerWindow => self.servers = None,
@@ -134,7 +136,7 @@ impl Program {
                 Event::Checked(server::ask(&origin, &system::get).is_ok_and(|answered| answered == origin))
             }),
             Do::Bar(bar) => self.show_bar(bar),
-            Do::Unread(count) => self.show_unread(count),
+            Do::Unread(count) => self.window(|window| system::show_unread(window, count)),
             // Drawn in the theme's colours by the website. The tray and the Dock will show them.
             Do::Icons(_) => {}
             Do::Save => {
@@ -158,24 +160,37 @@ impl Program {
         }
     }
 
+    fn window(&self, f: impl FnOnce(&Window)) {
+        if let Some(main) = &self.main {
+            f(&main.window);
+        }
+    }
+
     fn make(&self, bounds: Bounds, maximized: bool, zoom: f64, target: &Target) -> Main {
+        let size = bounds.size;
         let builder = WindowBuilder::new()
             .with_title(NAME)
-            .with_inner_size(LogicalSize::new(bounds.size.width, bounds.size.height))
-            .with_min_inner_size(LogicalSize::new(SMALLEST.width, SMALLEST.height))
+            .with_inner_size(LogicalSize::new(size.width, size.height))
+            // On a very small screen even the smallest size gives way.
+            .with_min_inner_size(LogicalSize::new(size.width.min(SMALLEST.width), size.height.min(SMALLEST.height)))
             .with_maximized(maximized)
             .with_background_color(BACKGROUND)
             .with_visible(false)
             .with_focused(false);
         let window = builder.build(target).expect("the system makes a window");
+        system::dress(&window);
         // Only now: the builder would take it for the place of what is inside, and the window would climb a little with
         // every start.
         put(&window, bounds);
+        // Windows forgets it when the window gets a place.
+        if cfg!(windows) && maximized {
+            window.set_maximized(true);
+        }
         #[cfg(feature = "stand-in")]
         crate::stand_in::unseen(&window);
         let tell = self.tell.clone();
         let tell = move |what| drop(tell.send_event(Told::App(Event::Page(what))));
-        let page = Website::new(&window, self.state.settings.server(), self.devtools, tell).expect("the system has a web view");
+        let page = Website::new(&window, self.state.settings.server(), self.devtools, tell).unwrap_or_else(system::no_web_view);
         page.zoom(zoom);
         Main { page, window }
     }
@@ -184,8 +199,8 @@ impl Program {
         self.hides = false;
         let Some(Main { page, window }) = &self.main else { return };
         // A screen may have gone while nobody saw the window.
-        let (is, screens) = (bounds(window), screens(window.available_monitors()));
-        let place = config::place(is, &screens);
+        let is = bounds(window);
+        let place = config::place(is, &window.available_monitors().map(system::screen).collect::<Vec<_>>());
         if place != is && !window.is_visible() {
             put(window, place);
         }
@@ -197,8 +212,10 @@ impl Program {
 
     fn hide(&mut self) {
         let Some(Main { window, .. }) = &self.main else { return };
-        self.hides = window.fullscreen().is_some();
-        if self.hides { system::leave_the_full_screen(window) } else { window.set_visible(false) }
+        self.hides = system::leaves_the_full_screen_first(window);
+        if !self.hides {
+            window.set_visible(false);
+        }
     }
 
     fn show_servers(&mut self, moved: Option<&Moved>, target: &Target) {
@@ -214,11 +231,12 @@ impl Program {
                 .with_focused(false)
                 .build(target)
                 .expect("the system makes a window");
+            system::dress(&window);
             #[cfg(feature = "stand-in")]
             crate::stand_in::unseen(&window);
             let tell = self.tell.clone();
             let tell = move |ask| drop(tell.send_event(Told::App(Event::ServerWindow(ask))));
-            let page = ServerPage::new(&window, self.state.settings.server(), moved, tell).expect("the system has a web view");
+            let page = ServerPage::new(&window, self.state.settings.server(), moved, tell).unwrap_or_else(system::no_web_view);
             self.servers = Some(Servers { page, window });
         }
         if let Some(Servers { page, window }) = &self.servers {
@@ -238,11 +256,6 @@ impl Program {
         window.set_progress_bar(ProgressBarState { state: Some(state), progress, desktop_filename: None });
     }
 
-    fn show_unread(&self, count: u32) {
-        let Some(Main { window, .. }) = &self.main else { return };
-        system::show_unread(window, count);
-    }
-
     /// The window goes on while the web thinks about it.
     fn ask_the_web(&self, ask: impl FnOnce() -> Event + Send + 'static) {
         let tell = self.tell.clone();
@@ -256,28 +269,14 @@ impl Program {
     }
 }
 
-fn screens(of: impl Iterator<Item = MonitorHandle>) -> Vec<Screen> {
-    let screen = |screen: MonitorHandle| {
-        let scale = screen.scale_factor();
-        let (at, size) = (screen.position().to_logical(scale), screen.size().to_logical(scale));
-        Screen { at: point(at), size: Size { width: size.width, height: size.height } }
-    };
-    of.map(screen).collect()
-}
-
 fn put(window: &Window, Bounds { at, size }: Bounds) {
     window.set_inner_size(LogicalSize::new(size.width, size.height));
     match at {
-        Some(at) => window.set_outer_position(LogicalPosition::new(at.x, at.y)),
+        Some(at) => system::put_at(window, at),
         None => system::put_in_the_middle(window),
     }
 }
 
 fn bounds(window: &Window) -> Bounds {
-    let at = window.outer_position().ok().map(|at| point(at.to_logical(window.scale_factor())));
-    Bounds { at, size: system::inner_size(window) }
-}
-
-fn point(at: LogicalPosition<f64>) -> Point {
-    Point { x: at.x, y: at.y }
+    Bounds { at: system::place_of(window), size: system::inner_size(window) }
 }

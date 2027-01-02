@@ -1,0 +1,1017 @@
+//! Microsoft's web view. Windows brings it along and keeps it up to date. wry makes it and puts it into the window. What
+//! it asks and reports about the website comes to `Guard`: wry doesn't say who asks for a right, and it knows nothing of
+//! a page that can't be reached, of files, or of a browser that has ended.
+//!
+//! Everything here happens on the main thread. Nothing here may wait: a question is a dialog that answers later.
+
+use super::Page;
+use crate::system;
+use std::cell::{Cell, Ref, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use std::{num::NonZeroIsize, thread};
+use tao::window::Window;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::*;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_STATE, HWND};
+use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, FindWindowExW};
+use windows::core::{HSTRING, Interface, PWSTR, Result, w};
+use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+use zekktris_desktop::app::{FromPage, Key, Step};
+use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk};
+use zekktris_desktop::downloads::{self, File};
+use zekktris_desktop::notice::Why;
+use zekktris_desktop::trust::{self, Place, Right, Way};
+
+const ENGINE: Engine = Engine {
+    send: "(text) => window.chrome.webview.postMessage(text)",
+    // The browser would take words from the server while the app is closed, but nobody passes them on.
+    missing: &["PushManager"],
+    menu_for_text_only: false,
+    plain_http_for_text_only: false,
+};
+
+/// What is seen before the first picture: the website's own background.
+const BACKGROUND: wry::RGBA = (0x0e, 0x14, 0x22, 0xff);
+
+// ── The browser behind the pages ──
+
+/// Both pages get the same switches: then they share one browser, which takes them from whoever comes first.
+fn environment(server: &str) -> wry::Result<ICoreWebView2Environment> {
+    let options = CoreWebView2EnvironmentOptions::default();
+    // SAFETY: plain values, set before anybody else has the options.
+    unsafe {
+        options.set_additional_browser_arguments(switches(server));
+        options.set_language(language());
+        // What is left of a crash stays on this computer.
+        options.set_is_custom_crash_reporting_enabled(true);
+    }
+    let options = ICoreWebView2EnvironmentOptions::from(options);
+    let folder = HSTRING::from(system::data_folder().as_path());
+    let (send, made) = mpsc::channel();
+    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+        // SAFETY: the folder and the options live until the call is over.
+        Box::new(move |done| unsafe { Ok(CreateCoreWebView2EnvironmentWithOptions(None, &folder, &options, &done)?) }),
+        Box::new(move |result, environment| {
+            result?;
+            let _ = send.send(environment);
+            Ok(())
+        }),
+    )?;
+    let environment = made.try_recv().ok().flatten();
+    environment.ok_or_else(|| windows::core::Error::from(ERROR_FILE_NOT_FOUND.to_hresult()).into())
+}
+
+fn switches(server: &str) -> String {
+    let mut all = vec![
+        // The first two are wry's own choice. The third would ask Microsoft about addresses.
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_owned(),
+        "--autoplay-policy=no-user-gesture-required".to_owned(),
+        // A call goes on and messages arrive while nobody can see the window.
+        "--disable-background-timer-throttling".to_owned(),
+        "--disable-renderer-backgrounding".to_owned(),
+        "--disable-backgrounding-occluded-windows".to_owned(),
+    ];
+    // A server at home without https: calls and encryption need this.
+    if server.starts_with("http:") {
+        all.push(format!("--unsafely-treat-insecure-origin-as-secure={server}"));
+    }
+    #[cfg(feature = "stand-in")]
+    all.extend(stand_in::SWITCHES.map(str::to_owned));
+    all.join(" ")
+}
+
+/// The language of this Windows. Without a word about it the website would be told another one.
+fn language() -> String {
+    let mut name = [0; 85];
+    // SAFETY: writes into `name`, and no more than its length.
+    let long = unsafe { LCIDToLocaleName(GetUserDefaultUILanguage().into(), Some(&mut name), LOCALE_ALLOW_NEUTRAL_NAMES) };
+    String::from_utf16_lossy(&name[..(long.max(1) - 1) as usize])
+}
+
+/// After a start for another server the browser of the one before may still be there, with other switches.
+fn patiently<T>(make: impl Fn() -> wry::Result<T>) -> wry::Result<T> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match make() {
+            Err(wry::Error::WebView2Error(Error::WindowsError(error)))
+                if error.code() == ERROR_INVALID_STATE.to_hresult() && Instant::now() < end =>
+            {
+                thread::sleep(Duration::from_millis(100));
+            }
+            made => return made,
+        }
+    }
+}
+
+// ── The website ──
+
+pub struct Website {
+    /// Made anew when its browser has ended.
+    view: RefCell<Option<WebView>>,
+    guard: Rc<Guard>,
+    zoom: Cell<f64>,
+}
+
+impl Website {
+    /// Opens nothing yet.
+    pub fn new(window: &Window, server: &str, devtools: bool, tell: impl Fn(FromPage) + Clone + 'static) -> wry::Result<Website> {
+        let guard = Rc::new(Guard {
+            window: system::handle(window),
+            server: server.to_owned(),
+            devtools,
+            tell: Box::new(tell),
+            at_home: Cell::new(false),
+            address: RefCell::default(),
+            came_with: Cell::new(0),
+            arrives: Cell::new(false),
+            notice: RefCell::default(),
+            silent: Cell::new(false),
+            gone: Cell::new(false),
+            files: RefCell::default(),
+            files_so_far: Cell::new(0),
+        });
+        let view = RefCell::new(Some(guard.new_view()?));
+        Ok(Website { view, guard, zoom: Cell::new(1.0) })
+    }
+
+    fn view(&self) -> Ref<'_, WebView> {
+        if self.guard.gone.take() {
+            // The old one goes first: it stands in the same place.
+            drop(self.view.take());
+            self.view.replace(Some(self.guard.new_view().unwrap_or_else(system::no_web_view)));
+            self.zoom(self.zoom.get());
+        }
+        Ref::map(self.view.borrow(), |view| view.as_ref().expect("a new one is there before anybody looks"))
+    }
+}
+
+impl Page for Website {
+    fn open(&self, address: &str) {
+        self.guard.address.replace(address.to_owned());
+        // SAFETY: a web address; loading it is what the view is for.
+        let _ = unsafe { self.view().webview().Navigate(&HSTRING::from(address)) };
+    }
+
+    fn notice(&self, html: &str) {
+        self.guard.notice.replace(Some(html.to_owned()));
+        // SAFETY: a page without an address belongs to no server, so it gets no rights and no bridge.
+        let _ = unsafe { self.view().webview().NavigateToString(&HSTRING::from(html)) };
+    }
+
+    fn run(&self, script: &str) {
+        // SAFETY: nobody waits for an answer.
+        let _ = unsafe { self.view().webview().ExecuteScript(&HSTRING::from(script), None) };
+    }
+
+    fn zoom(&self, factor: f64) {
+        self.zoom.set(factor);
+        // SAFETY: any positive number will do.
+        let _ = unsafe { self.view().controller().SetZoomFactor(factor) };
+    }
+
+    fn reload(&self) {
+        if self.guard.gone.get() {
+            let address = self.guard.address.borrow().clone();
+            return self.open(&address);
+        }
+        // SAFETY: nothing to hold.
+        let _ = unsafe { self.view().webview().Reload() };
+    }
+
+    /// The browser can't be asked to end only the page, but it does when the view is closed.
+    fn end(&self) {
+        self.guard.ended(true);
+    }
+
+    fn look_at_downloads(&self) {
+        self.guard.look_at_files();
+    }
+
+    fn focus(&self) {
+        let _ = self.view().focus();
+    }
+}
+
+/// The window again, for a view that is made later.
+struct Inside(HWND);
+
+impl HasWindowHandle for Inside {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        let handle = NonZeroIsize::new(self.0.0 as isize).ok_or(HandleError::Unavailable)?;
+        // SAFETY: the page goes before its window (program.rs), so the window is there.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(handle))) })
+    }
+}
+
+/// wry puts each view into a small window of its own, and leaves that behind when the view is gone.
+fn clear(window: HWND) {
+    // SAFETY: windows of this thread that nobody uses any more.
+    while let Ok(old) = unsafe { FindWindowExW(Some(window), None, w!("WRY_WEBVIEW"), None) } {
+        // SAFETY: as above.
+        if unsafe { DestroyWindow(old) }.is_err() {
+            return;
+        }
+    }
+}
+
+/// Says how the server answered, before anything of its page can be seen. The browser itself tells it when everything is
+/// loaded. A server that is just starting answers 502 or 503, and the app has a better page for that.
+fn arrival(server: &str) -> String {
+    format!(
+        "if (window.top === window && location.origin === {}) {{
+            const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 200;
+            if (status >= 500) window.stop();
+            window.chrome.webview.postMessage(`there ${{status}}`);
+        }}",
+        serde_json::json!(server)
+    )
+}
+
+// ── The guard ──
+
+/// Decides for the browser where a page may go, asks what a page wants to ask, and reports what happens. It doesn't know
+/// the view: the view holds it.
+struct Guard {
+    window: HWND,
+    server: String,
+    devtools: bool,
+    tell: Box<dyn Fn(FromPage)>,
+    /// The window shows a page of the server.
+    at_home: Cell<bool>,
+    /// Where it is, or wants to go.
+    address: RefCell<String>,
+    /// The number of the wish that brought the page which is there now.
+    came_with: Cell<u64>,
+    /// A page of the server is there, and hasn't said yet how it was answered.
+    arrives: Cell<bool>,
+    /// The app's own page, until the website is there.
+    notice: RefCell<Option<String>>,
+    /// The page doesn't answer.
+    silent: Cell<bool>,
+    /// The view is of no use any more.
+    gone: Cell<bool>,
+    files: RefCell<Vec<Saving>>,
+    files_so_far: Cell<u64>,
+}
+
+/// A file on its way.
+struct Saving {
+    id: u64,
+    download: ICoreWebView2DownloadOperation,
+}
+
+/// Calls a method of the guard with what the browser says.
+fn on<A: Interface + 'static>(guard: &Rc<Guard>, what: fn(&Rc<Guard>, &ICoreWebView2, &A) -> Result<()>) -> EventClosure<Option<ICoreWebView2>, Option<A>> {
+    let guard = guard.clone();
+    Box::new(move |view, about| view.zip(about).map_or(Ok(()), |(view, about)| what(&guard, &view, &about)))
+}
+
+/// Reads one of the browser's texts.
+fn text(read: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
+    let mut text = PWSTR::null();
+    read(&mut text)?;
+    Ok(take_pwstr(text))
+}
+
+/// Reads one of its numbers, or a yes or no.
+fn value<T: Default>(read: impl FnOnce(*mut T) -> Result<()>) -> Result<T> {
+    let mut value = T::default();
+    read(&mut value)?;
+    Ok(value)
+}
+
+impl Guard {
+    fn tell(&self, what: FromPage) {
+        (self.tell)(what);
+    }
+
+    fn new_view(self: &Rc<Guard>) -> wry::Result<WebView> {
+        let view = patiently(|| {
+            clear(self.window);
+            let guard = self.clone();
+            WebViewBuilder::new()
+                .with_environment(environment(&self.server)?)
+                .with_initialization_script(bridge::start_script(&self.server, &ENGINE))
+                .with_initialization_script(arrival(&self.server))
+                .with_document_title_changed_handler(move |title| guard.tell(FromPage::Title(title)))
+                .with_background_color(BACKGROUND)
+                // The browser's own: search in the page, print, view the source.
+                .with_browser_accelerator_keys(self.devtools)
+                .with_general_autofill_enabled(false)
+                .with_focused(false)
+                .with_devtools(self.devtools)
+                .build(&Inside(self.window))
+        })?;
+        self.watch(&view)?;
+        Ok(view)
+    }
+
+    /// Before the first address is opened.
+    fn watch(self: &Rc<Guard>, view: &WebView) -> Result<()> {
+        let (web, controller) = (view.webview(), view.controller());
+        let (fills, closes, keys) = (self.clone(), self.clone(), self.clone());
+        let token = &mut 0;
+        // SAFETY: each handler takes what its event gives, and they all go with the view. The settings are plain values.
+        unsafe {
+            let settings = web.Settings()?.cast::<ICoreWebView2Settings8>()?;
+            settings.SetUserAgent(&HSTRING::from(user_agent(&text(|it| settings.UserAgent(it))?)))?;
+            settings.SetAreDefaultScriptDialogsEnabled(false)?;
+            settings.SetIsBuiltInErrorPageEnabled(false)?;
+            settings.SetAreHostObjectsAllowed(false)?;
+            settings.SetIsReputationCheckingRequired(false)?;
+            web.add_NavigationStarting(&NavigationStartingEventHandler::create(on(self, Guard::wants_to_go)), token)?;
+            web.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(on(self, Guard::frame_wants_to_go)), token)?;
+            web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(on(self, Guard::wants_a_window)), token)?;
+            web.add_ContentLoading(&ContentLoadingEventHandler::create(on(self, Guard::is_there)), token)?;
+            web.add_SourceChanged(&SourceChangedEventHandler::create(on(self, Guard::is_elsewhere)), token)?;
+            web.add_NavigationCompleted(&NavigationCompletedEventHandler::create(on(self, Guard::is_complete)), token)?;
+            web.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(on(self, Guard::hears)), token)?;
+            web.add_PermissionRequested(&PermissionRequestedEventHandler::create(on(self, Guard::wants_a_right)), token)?;
+            web.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(on(self, Guard::asks)), token)?;
+            web.add_ProcessFailed(&ProcessFailedEventHandler::create(on(self, Guard::has_failed)), token)?;
+            let web = web.cast::<ICoreWebView2_18>()?;
+            web.add_DownloadStarting(&DownloadStartingEventHandler::create(on(self, Guard::asks_where_to)), token)?;
+            web.add_ContextMenuRequested(&ContextMenuRequestedEventHandler::create(on(self, Guard::opens_a_menu)), token)?;
+            web.add_BasicAuthenticationRequested(&BasicAuthenticationRequestedEventHandler::create(on(self, Guard::wants_a_password)), token)?;
+            web.add_LaunchingExternalUriScheme(&LaunchingExternalUriSchemeEventHandler::create(on(self, Guard::starts_a_program)), token)?;
+            // These say nothing but that it happened.
+            web.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |view, _| {
+                    let Some(view) = view else { return Ok(()) };
+                    fills.tell(FromPage::FullScreen(value(|it| view.ContainsFullScreenElement(it))?.as_bool()));
+                    Ok(())
+                })),
+                token,
+            )?;
+            web.add_WindowCloseRequested(
+                &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                    closes.ended(true);
+                    Ok(())
+                })),
+                token,
+            )?;
+            controller.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, pressed| pressed.map_or(Ok(()), |pressed| keys.pressed(&pressed)))),
+                token,
+            )
+        }
+    }
+
+    // ── Where a page may go ──
+
+    fn wants_to_go(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2NavigationStartingEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the wish.
+        let address = text(|it| unsafe { wish.Uri(it) })?;
+        // That is how the app's own page comes. No page can open such an address in the window by itself.
+        if self.notice.borrow().is_some() && address.starts_with("data:text/html") {
+            return Ok(());
+        }
+        match trust::way(&address, Place::Window, false, &self.server, self.at_home.get()) {
+            Way::Open => {
+                self.address.replace(address);
+                return Ok(());
+            }
+            Way::Leave => self.tell(FromPage::Leaves(address)),
+            Way::Moved => self.tell(FromPage::Moved(address)),
+            Way::Save | Way::Nowhere => {}
+        }
+        // SAFETY: the answer to the wish, given once.
+        unsafe { wish.SetCancel(true) }
+    }
+
+    fn frame_wants_to_go(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2NavigationStartingEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the wish.
+        let address = text(|it| unsafe { wish.Uri(it) })?;
+        let stays = trust::way(&address, Place::Frame, false, &self.server, true) == Way::Open;
+        // SAFETY: the answer to the wish, given once.
+        unsafe { wish.SetCancel(!stays) }
+    }
+
+    /// A new window is never ours, and only a click opens the browser.
+    fn wants_a_window(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2NewWindowRequestedEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the wish, and answers it.
+        let (address, clicked) = unsafe {
+            wish.SetHandled(true)?;
+            (text(|it| wish.Uri(it))?, value(|it| wish.IsUserInitiated(it))?)
+        };
+        let way = trust::way(&address, Place::NewWindow, false, &self.server, self.at_home.get());
+        if clicked.as_bool() && way == Way::Leave {
+            self.tell(FromPage::Leaves(address));
+        }
+        Ok(())
+    }
+
+    /// What may leave has left by now (`wants_to_go`). Nothing else starts a program.
+    fn starts_a_program(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2LaunchingExternalUriSchemeEventArgs) -> Result<()> {
+        // SAFETY: the answer to the wish, given once.
+        unsafe { wish.SetCancel(true) }
+    }
+
+    // ── What is there ──
+
+    fn is_there(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2ContentLoadingEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the page.
+        let (address, failed, number) =
+            unsafe { (text(|it| view.Source(it))?, value(|it| what.IsErrorPage(it))?, value(|it| what.NavigationId(it))?) };
+        let at_home = !failed.as_bool() && trust::same_origin(&address, &self.server);
+        self.at_home.set(at_home);
+        self.arrives.set(at_home);
+        self.came_with.set(number);
+        Ok(())
+    }
+
+    /// Also without a new page: the website goes from one of its places to another.
+    fn is_elsewhere(self: &Rc<Guard>, view: &ICoreWebView2, _: &ICoreWebView2SourceChangedEventArgs) -> Result<()> {
+        // SAFETY: reads where the page is.
+        let address = text(|it| unsafe { view.Source(it) })?;
+        if trust::same_origin(&address, &self.server) {
+            self.address.replace(address);
+        }
+        Ok(())
+    }
+
+    /// The word of `arrival`.
+    fn has_come(&self, view: &ICoreWebView2, status: u16) {
+        // Once for each page. Otherwise a page could say it again and again.
+        if !self.arrives.take() {
+            return;
+        }
+        if status >= 500 {
+            return self.has_not_come(view, Why::Busy(status));
+        }
+        self.notice.take();
+        self.tell(FromPage::Opened);
+    }
+
+    fn has_not_come(&self, view: &ICoreWebView2, why: Why) {
+        self.at_home.set(false);
+        // An empty page has taken the place of the app's own one, which still says what is wrong.
+        if let Some(notice) = self.notice.borrow().clone() {
+            // SAFETY: as in `Website::notice`.
+            let _ = unsafe { view.NavigateToString(&HSTRING::from(notice)) };
+        }
+        self.tell(FromPage::Failed { why, address: self.address.borrow().clone() });
+    }
+
+    fn is_complete(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2NavigationCompletedEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the page.
+        let (good, number, error, status) = unsafe {
+            let status = what.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?;
+            (
+                value(|it| what.IsSuccess(it))?,
+                value(|it| what.NavigationId(it))?,
+                value(|it| what.WebErrorStatus(it))?,
+                value(|it| status.HttpStatusCode(it))?,
+            )
+        };
+        // Otherwise something else was asked for, or a file came: the page from before is still there.
+        if number != self.came_with.get() {
+            return Ok(());
+        }
+        // A page on which no script ran, or that says "not found": it is there.
+        if good.as_bool() || status >= 400 {
+            self.has_come(view, status.try_into().unwrap_or(200));
+        } else if let Some(why) = why(error) {
+            self.has_not_come(view, why);
+        }
+        Ok(())
+    }
+
+    fn has_failed(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2ProcessFailedEventArgs) -> Result<()> {
+        // SAFETY: reads which process it is.
+        match value(|it| unsafe { what.ProcessFailedKind(it) })? {
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => self.ended(true),
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => self.ended(false),
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => self.hangs(view)?,
+            // The browser starts these again by itself.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn ended(&self, with_its_view: bool) {
+        self.at_home.set(false);
+        self.silent.set(false);
+        if with_its_view {
+            self.gone.set(true);
+            // Nobody will hear of them again.
+            for file in self.files.take() {
+                self.tell(FromPage::Download { id: file.id, step: Step::Ends(downloads::State::Interrupted) });
+            }
+        }
+        // Nobody waits for the answer to its question any more.
+        system::end_question(self.window);
+        self.tell(FromPage::Ended);
+    }
+
+    /// The browser says that a page hangs, more than once, but not that it goes on. So the page is asked something.
+    fn hangs(self: &Rc<Guard>, view: &ICoreWebView2) -> Result<()> {
+        if self.silent.replace(true) {
+            return Ok(());
+        }
+        self.tell(FromPage::Silent(true));
+        let guard = self.clone();
+        let answered = ExecuteScriptCompletedHandler::create(Box::new(move |_, _| {
+            if guard.silent.take() {
+                guard.tell(FromPage::Silent(false));
+            }
+            Ok(())
+        }));
+        // SAFETY: the handler takes what this call gives.
+        unsafe { view.ExecuteScript(w!("0"), &answered) }
+    }
+
+    // ── What a page asks for ──
+
+    /// Comes from the page in the window only. What a frame says has an event of its own.
+    fn hears(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2WebMessageReceivedEventArgs) -> Result<()> {
+        // SAFETY: reads what was said, and who said it, by the browser's own word.
+        let (said, address) = unsafe { (text(|it| what.TryGetWebMessageAsString(it))?, text(|it| what.Source(it))?) };
+        if let Some(status) = said.strip_prefix("there ").filter(|_| trust::same_origin(&address, &self.server)) {
+            self.has_come(view, status.parse().unwrap_or(200));
+        } else if let Some(ask) = bridge::asked(&said, &Sender { origin: &address, main_frame: true }, &self.server) {
+            self.tell(FromPage::Asks(ask));
+        }
+        Ok(())
+    }
+
+    fn wants_a_right(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2PermissionRequestedEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the wish.
+        let (asking, kind) = unsafe { (text(|it| wish.Uri(it))?, value(|it| wish.PermissionKind(it))?) };
+        let allowed = trust::allowed(right(kind), &asking, &self.server);
+        let answer = if allowed { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY };
+        // SAFETY: the answer to the wish, given once.
+        unsafe {
+            // The browser remembers only a yes: without that the page doesn't get the names of the microphones.
+            wish.cast::<ICoreWebView2PermissionRequestedEventArgs3>()?.SetSavesInProfile(allowed)?;
+            wish.SetState(answer)
+        }
+    }
+
+    /// The browser would ask for a name and a password in its own words, whatever server it is for.
+    fn wants_a_password(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2BasicAuthenticationRequestedEventArgs) -> Result<()> {
+        // SAFETY: the answer to the wish, given once.
+        unsafe { wish.SetCancel(true) }
+    }
+
+    fn asks(self: &Rc<Guard>, _: &ICoreWebView2, question: &ICoreWebView2ScriptDialogOpeningEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the question.
+        let (asking, kind, words) =
+            unsafe { (text(|it| question.Uri(it))?, value(|it| question.Kind(it))?, text(|it| question.Message(it))?) };
+        if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD {
+            // No page keeps anybody from leaving.
+            // SAFETY: the answer, given once.
+            return unsafe { question.Accept() };
+        }
+        // Without an answer it is "no". The website never asks for a text, so Zekktris has no dialog for that.
+        if !trust::same_origin(&asking, &self.server) || kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT {
+            return Ok(());
+        }
+        // SAFETY: the page waits until this is completed, which happens exactly once: `system` promises it.
+        let later = unsafe { question.GetDeferral()? };
+        let question = question.clone();
+        // SAFETY: as above.
+        let answer = self.waiting(move |yes: bool| unsafe {
+            if yes {
+                let _ = question.Accept();
+            }
+            let _ = later.Complete();
+        });
+        if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
+            system::ask(self.window, &words, answer);
+        } else {
+            system::say(self.window, &words, || answer(true));
+        }
+        Ok(())
+    }
+
+    /// Reports that the page waits for a person, until the answer is there.
+    fn waiting<A>(self: &Rc<Guard>, answer: impl FnOnce(A) + 'static) -> impl FnOnce(A) + 'static {
+        let guard = self.clone();
+        guard.tell(FromPage::Waits(true));
+        move |it| {
+            guard.tell(FromPage::Waits(false));
+            answer(it);
+        }
+    }
+
+    /// Only what somebody needs who writes or has selected something. The rest belongs to a browser: reload, open in a new
+    /// window, save the picture.
+    fn opens_a_menu(self: &Rc<Guard>, _: &ICoreWebView2, menu: &ICoreWebView2ContextMenuRequestedEventArgs) -> Result<()> {
+        // SAFETY: reads the menu and takes entries out before it is shown.
+        unsafe {
+            let all = menu.MenuItems()?;
+            let mut left = value(|it| all.Count(it))?;
+            for at in (0..left).rev() {
+                let name = text(|it| all.GetValueAtIndex(at)?.Name(it))?;
+                let stays = self.devtools || for_text(&name);
+                #[cfg(feature = "stand-in")]
+                crate::stand_in::note(format!("Menu({name}: {stays})"));
+                if !stays {
+                    all.RemoveValueAtIndex(at)?;
+                    left -= 1;
+                }
+            }
+            menu.SetHandled(left == 0)
+        }
+    }
+
+    fn pressed(&self, what: &ICoreWebView2AcceleratorKeyPressedEventArgs) -> Result<()> {
+        // SAFETY: reads which key it is and which ones are held.
+        let (kind, key, state, held) = unsafe {
+            (
+                value(|it| what.KeyEventKind(it))?,
+                value(|it| what.VirtualKey(it))?,
+                value(|it| what.PhysicalKeyStatus(it))?,
+                [VK_CONTROL, VK_MENU].map(|key| GetKeyState(key.0.into()) < 0),
+            )
+        };
+        let Some(key) = meant(VIRTUAL_KEY(key as u16), held) else { return Ok(()) };
+        // SAFETY: the answer, given once.
+        unsafe { what.SetHandled(true)? };
+        let steps = matches!(key, Key::Larger | Key::Smaller);
+        // A key that is held is pressed again and again.
+        if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && (steps || !state.WasKeyDown.as_bool()) {
+            self.tell(FromPage::Pressed(key));
+        }
+        Ok(())
+    }
+
+    // ── Files ──
+
+    fn asks_where_to(self: &Rc<Guard>, _: &ICoreWebView2, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
+        // SAFETY: reads what the browser says about the file. Its own list of files isn't shown.
+        let (download, address, suggested, total) = unsafe {
+            file.SetHandled(true)?;
+            let download = file.DownloadOperation()?;
+            let total = value(|it| download.TotalBytesToReceive(it))?;
+            let address = text(|it| download.Uri(it))?;
+            (download, address, PathBuf::from(text(|it| file.ResultFilePath(it))?), total)
+        };
+        if trust::way(&address, Place::Frame, true, &self.server, true) != Way::Save {
+            // SAFETY: the answer, given once.
+            return unsafe { file.SetCancel(true) };
+        }
+        let id = self.files_so_far.get() + 1;
+        self.files_so_far.set(id);
+        let name = suggested.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let begins = Step::Begins(File { name, received: 0, total: total.try_into().unwrap_or(0) });
+        // SAFETY: the file waits until this is completed, which happens exactly once: `system` promises it.
+        let later = unsafe { file.GetDeferral()? };
+        let (guard, file) = (self.clone(), file.clone());
+        let chosen = self.waiting(move |target: Option<PathBuf>| {
+            guard.tell(FromPage::Download { id, step: begins });
+            let goes_on = target.is_some_and(|target| guard.take_care_of(id, &download, &file, &target).is_ok());
+            if !goes_on {
+                // SAFETY: the answer, given once.
+                let _ = unsafe { file.SetCancel(true) };
+                guard.tell(FromPage::Download { id, step: Step::Ends(downloads::State::Cancelled) });
+            }
+            // SAFETY: as above.
+            let _ = unsafe { later.Complete() };
+        });
+        system::save_as(self.window, &suggested, chosen);
+        Ok(())
+    }
+
+    /// The browser lets it grow under another name. A file with the same name isn't touched until it is whole.
+    fn take_care_of(
+        self: &Rc<Guard>,
+        id: u64,
+        download: &ICoreWebView2DownloadOperation,
+        file: &ICoreWebView2DownloadStartingEventArgs,
+        target: &std::path::Path,
+    ) -> Result<()> {
+        let guard = self.clone();
+        let changed = StateChangedEventHandler::create(Box::new(move |download, _| download.map_or(Ok(()), |download| guard.file_changed(id, &download))));
+        // SAFETY: the handler takes what the event gives, and goes with the download.
+        unsafe {
+            file.SetResultFilePath(&HSTRING::from(target))?;
+            download.add_StateChanged(&changed, &mut 0)?;
+        }
+        self.files.borrow_mut().push(Saving { id, download: download.clone() });
+        Ok(())
+    }
+
+    fn look_at_files(&self) {
+        for file in self.files.borrow().iter() {
+            // SAFETY: reads two numbers. A size that nobody knows is below zero.
+            let (received, total) =
+                unsafe { (value(|it| file.download.BytesReceived(it)), value(|it| file.download.TotalBytesToReceive(it))) };
+            let count = |n: Result<i64>| n.ok().and_then(|n| n.try_into().ok()).unwrap_or(0);
+            self.tell(FromPage::Download { id: file.id, step: Step::Grew { received: count(received), total: count(total) } });
+        }
+    }
+
+    fn file_changed(&self, id: u64, download: &ICoreWebView2DownloadOperation) -> Result<()> {
+        // SAFETY: reads how it goes.
+        let how = match value(|it| unsafe { download.State(it) })? {
+            COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => downloads::State::Completed,
+            COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => downloads::State::Interrupted,
+            _ => return Ok(()),
+        };
+        // How much has come in the end.
+        self.look_at_files();
+        let before = self.files.borrow().len();
+        self.files.borrow_mut().retain(|file| file.id != id);
+        // An interrupted one changes once more when it is cancelled.
+        if self.files.borrow().len() == before {
+            return Ok(());
+        }
+        self.tell(FromPage::Download { id, step: Step::Ends(how) });
+        // Nobody can go on with it later, so its part goes too.
+        // SAFETY: nothing to hold.
+        if how == downloads::State::Interrupted { unsafe { download.Cancel() } } else { Ok(()) }
+    }
+}
+
+// ── The browser's words, in ours ──
+
+/// The server knows the app by `zekktris-desktop`, in small letters.
+fn user_agent(browser: &str) -> String {
+    format!("{browser} zekktris-desktop/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn right(kind: COREWEBVIEW2_PERMISSION_KIND) -> Right {
+    match kind {
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE | COREWEBVIEW2_PERMISSION_KIND_CAMERA => Right::MicrophoneOrCamera,
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Right::Notifications,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Right::ReadClipboard,
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Right::Location,
+        _ => Right::Other,
+    }
+}
+
+/// Why a page didn't come. `None`: nothing is wrong, something else was opened instead, or the guard said no.
+fn why(error: COREWEBVIEW2_WEB_ERROR_STATUS) -> Option<Why> {
+    Some(match error {
+        COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return None,
+        COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => Why::Offline,
+        COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE
+        | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => Why::Unreachable,
+        COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+        | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Why::Certificate,
+        other => Why::Other(other.0.into()),
+    })
+}
+
+/// What the names of the menu's entries for text are.
+fn for_text(name: &str) -> bool {
+    ["undo", "redo", "cut", "copy", "paste", "selectAll"].contains(&name)
+}
+
+/// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
+fn meant(key: VIRTUAL_KEY, held: [bool; 2]) -> Option<Key> {
+    Some(match (key, held) {
+        (VK_F5, [false, false]) | (VK_R, [true, false]) => Key::Reload,
+        (VK_F11, [false, false]) => Key::FullScreen,
+        (VK_W, [true, false]) => Key::Close,
+        (VK_M, [true, false]) => Key::Minimize,
+        (VK_OEM_PLUS | VK_ADD, [true, false]) => Key::Larger,
+        (VK_OEM_MINUS | VK_SUBTRACT, [true, false]) => Key::Smaller,
+        (VK_0 | VK_NUMPAD0, [true, false]) => Key::Normal,
+        _ => return None,
+    })
+}
+
+// ── The window in which somebody chooses a server ──
+
+/// It only ever shows the app's own page. Its messages come to it alone, so the website can't speak here.
+pub struct ServerPage {
+    view: WebView,
+}
+
+impl ServerPage {
+    pub fn new(window: &Window, server: &str, moved: Option<&Moved>, tell: impl Fn(ServerAsk) + 'static) -> wry::Result<ServerPage> {
+        let view = patiently(|| {
+            clear(system::handle(window));
+            WebViewBuilder::new()
+                .with_environment(environment(server)?)
+                .with_incognito(true)
+                .with_initialization_script(bridge::server_script(server, moved, &ENGINE))
+                .with_html(bridge::SERVER_PAGE)
+                .with_navigation_handler(|address| address.starts_with("data:text/html"))
+                .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                .with_background_color(BACKGROUND)
+                .with_browser_accelerator_keys(false)
+                .with_general_autofill_enabled(false)
+                .with_focused(false)
+                .with_devtools(false)
+                .build(window)
+        })?;
+        let hears = WebMessageReceivedEventHandler::create(Box::new(move |_, what| {
+            let Some(what) = what else { return Ok(()) };
+            // SAFETY: reads what was said.
+            if let Some(ask) = bridge::server_asked(&text(|it| unsafe { what.TryGetWebMessageAsString(it) })?) {
+                tell(ask);
+            }
+            Ok(())
+        }));
+        // SAFETY: the handler takes what the event gives, and goes with the view.
+        unsafe { view.webview().add_WebMessageReceived(&hears, &mut 0)? };
+        Ok(ServerPage { view })
+    }
+
+    pub fn failed(&self, why: &str) {
+        let _ = self.view.evaluate_script(&bridge::failed_to_connect(why));
+    }
+
+    pub fn focus(&self) {
+        let _ = self.view.focus();
+    }
+}
+
+// ── For tests only ──
+
+/// Made-up devices, and a way to ask a page something.
+#[cfg(feature = "stand-in")]
+mod stand_in {
+    use super::*;
+    use serde_json::{Value, json};
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+
+    /// A microphone that beeps and a camera that draws. The screen is the real one, and nobody has to choose it.
+    pub const SWITCHES: [&str; 3] =
+        ["--use-fake-device-for-media-stream", "--auto-select-desktop-capture-source=Entire", "--mute-audio"];
+
+    type Answer = std::result::Result<Value, String>;
+
+    impl Website {
+        pub fn ask(&self, script: &str, answer: impl FnOnce(Answer) + 'static) {
+            ask(&self.view(), script, answer);
+        }
+
+        pub fn picture(&self, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+            picture(&self.view(), done);
+        }
+
+        /// The number of the process the page runs in, for a test that ends it. 0: there is none.
+        pub fn process(&self) -> u32 {
+            if self.guard.gone.get() { 0 } else { process(&self.view()).unwrap_or(0) }
+        }
+    }
+
+    impl ServerPage {
+        pub fn ask(&self, script: &str, answer: impl FnOnce(Answer) + 'static) {
+            ask(&self.view, script, answer);
+        }
+
+        pub fn picture(&self, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+            picture(&self.view, done);
+        }
+    }
+
+    /// As from the developer tools: it waits for a promise, and counts as a click.
+    fn ask(view: &WebView, script: &str, answer: impl FnOnce(Answer) + 'static) {
+        let whole = format!("(async () => {{ const it = await ({script}\n); return JSON.stringify(it === undefined ? null : it) }})()");
+        let what = json!({ "expression": whole, "awaitPromise": true, "returnByValue": true, "userGesture": true });
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, said| {
+            answer(result.map_err(|error| format!("{error} {said}")).and_then(|()| read(&said)));
+            Ok(())
+        }));
+        // SAFETY: the texts live until the call is over, and the handler takes what it gives.
+        let _ = unsafe { view.webview().CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &HSTRING::from(what.to_string()), &done) };
+    }
+
+    fn read(said: &str) -> Answer {
+        let said: Value = serde_json::from_str(said).unwrap_or_default();
+        match &said["exceptionDetails"] {
+            // Something JSON has no word for, like a function.
+            Value::Null => Ok(said["result"]["value"].as_str().and_then(|it| serde_json::from_str(it).ok()).unwrap_or_default()),
+            bad => Err(bad["exception"]["description"].as_str().unwrap_or("it went wrong").to_owned()),
+        }
+    }
+
+    /// What the page looks like, as PNG.
+    fn picture(view: &WebView, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+        // SAFETY: a new place in memory, which goes with the stream.
+        let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else { return done(None) };
+        let into = stream.clone();
+        let taken = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            done(result.and_then(|()| bytes(&stream)).ok());
+            Ok(())
+        }));
+        // SAFETY: the handler takes what this call gives.
+        let _ = unsafe { view.webview().CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &into, &taken) };
+    }
+
+    fn bytes(of: &IStream) -> Result<Vec<u8>> {
+        let mut about = STATSTG::default();
+        // SAFETY: asks how much there is, and reads as much into a place of that length.
+        unsafe {
+            of.Stat(&mut about, STATFLAG_NONAME)?;
+            of.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut all = vec![0; about.cbSize as usize];
+            of.Read(all.as_mut_ptr().cast(), all.len() as u32, None).ok()?;
+            Ok(all)
+        }
+    }
+
+    fn process(view: &WebView) -> std::result::Result<u32, Error> {
+        let (send, all) = mpsc::channel();
+        let browser = view.environment().cast::<ICoreWebView2Environment13>()?;
+        GetProcessExtendedInfosCompletedHandler::wait_for_async_operation(
+            // SAFETY: the handler takes what this call gives.
+            Box::new(move |done| unsafe { Ok(browser.GetProcessExtendedInfos(&done)?) }),
+            Box::new(move |result, all| {
+                result?;
+                let _ = send.send(all);
+                Ok(())
+            }),
+        )?;
+        let Some(all) = all.try_recv().ok().flatten() else { return Ok(0) };
+        // SAFETY: reads lists that belong to nobody else.
+        unsafe {
+            let here = text(|it| view.webview().Source(it))?;
+            for at in 0..value(|it| all.Count(it))? {
+                let one = all.GetValueAtIndex(at)?;
+                let frames = one.AssociatedFrameInfos()?.GetIterator()?;
+                while value(|it| frames.HasCurrent(it))?.as_bool() {
+                    if text(|it| frames.GetCurrent()?.Source(it))? == here {
+                        return Ok(value(|it| one.ProcessInfo()?.ProcessId(it))? as u32);
+                    }
+                    let _ = value(|it| frames.MoveNext(it))?;
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_server_at_home_without_https_gets_a_switch_of_its_own() {
+        assert!(!switches("https://chat.example.com").contains("insecure"));
+        let at_home = switches("http://192.168.1.20:5550");
+        assert!(at_home.contains(" --unsafely-treat-insecure-origin-as-secure=http://192.168.1.20:5550"));
+        assert!(at_home.contains("--autoplay-policy=no-user-gesture-required"));
+    }
+
+    #[test]
+    fn the_user_agent_names_the_app_as_the_server_knows_it() {
+        let named = user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0 Edg/158.0");
+        assert!(named.contains("Edg/158.0 zekktris-desktop/2."));
+        // "Electron/" would make the website take it for the other app, and a big Z the server for a phone.
+        assert!(!named.contains("Electron/") && !named.contains("Zekktris"));
+    }
+
+    #[test]
+    fn a_page_gets_only_what_the_website_needs() {
+        let server = "https://chat.example.com";
+        let gets = |kind| trust::allowed(right(COREWEBVIEW2_PERMISSION_KIND(kind)), server, server);
+        // 1 and 2: the microphone and the camera. 4: notifications.
+        assert_eq!((0..20).filter(|&kind| gets(kind)).collect::<Vec<_>>(), [1, 2, 4]);
+    }
+
+    #[test]
+    fn a_failure_says_why_and_a_change_of_mind_is_none() {
+        let why = |error| why(COREWEBVIEW2_WEB_ERROR_STATUS(error));
+        assert_eq!(why(14), None);
+        assert_eq!(why(11), Some(Why::Offline));
+        for unreachable in [6, 7, 12, 13] {
+            assert_eq!(why(unreachable), Some(Why::Unreachable), "{unreachable}");
+        }
+        for certificate in 1..=5 {
+            assert_eq!(why(certificate), Some(Why::Certificate), "{certificate}");
+        }
+        assert_eq!(why(16), Some(Why::Other(16)));
+    }
+
+    #[test]
+    fn keys_mean_something_only_as_they_are_known() {
+        for (key, held, is) in [
+            (VK_F5, [false, false], Some(Key::Reload)),
+            (VK_R, [true, false], Some(Key::Reload)),
+            (VK_F11, [false, false], Some(Key::FullScreen)),
+            (VK_W, [true, false], Some(Key::Close)),
+            (VK_M, [true, false], Some(Key::Minimize)),
+            (VK_ADD, [true, false], Some(Key::Larger)),
+            (VK_OEM_MINUS, [true, false], Some(Key::Smaller)),
+            (VK_NUMPAD0, [true, false], Some(Key::Normal)),
+            // Somebody writes.
+            (VK_R, [false, false], None),
+            (VK_0, [false, false], None),
+            // Ctrl and Alt together are the key for the third letter on a German keyboard.
+            (VK_OEM_MINUS, [true, true], None),
+            (VK_K, [true, false], None),
+        ] {
+            assert_eq!(meant(key, held), is, "{key:?} {held:?}");
+        }
+    }
+}

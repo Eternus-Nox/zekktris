@@ -1,5 +1,6 @@
 //! macOS. Everything here belongs to the main thread, except `get`.
 
+use super::split;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send};
@@ -13,11 +14,14 @@ use objc2_foundation::{
     NSURLSession, NSURLSessionConfiguration,
 };
 use std::{cell::Cell, env, fs, io, path::Path, path::PathBuf, process::Command, sync::mpsc};
+use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoop;
+use tao::monitor::MonitorHandle;
 use tao::platform::macos::{EventLoopExtMacOS, WindowExtMacOS};
 use tao::window::Window;
 use zekktris_desktop::app::Start;
-use zekktris_desktop::config::Size;
+use zekktris_desktop::config::{Point, Screen, Size};
+pub use zekktris_desktop::once::Socket as Door;
 use zekktris_desktop::server::{NoReply, Reply};
 
 /// The id macOS knows this program by. Everything that is stored lies under it. Outside a bundle there is none, and
@@ -67,6 +71,11 @@ pub fn start_again() -> io::Result<()> {
     start.spawn().map(drop)
 }
 
+/// Every Mac has one, so this is a fault of ours.
+pub fn no_web_view<T>(error: wry::Error) -> T {
+    panic!("there is no web view: {error}")
+}
+
 // ── The window ──
 
 /// Before the event loop runs. A start at login doesn't take the keyboard away from anybody.
@@ -76,6 +85,9 @@ pub fn prepare<T>(events: &mut EventLoop<T>, start: &Start) {
     stand_in::stay_aside(events);
 }
 
+/// The icon stands in the Dock, and not on a window.
+pub fn dress(_: &Window) {}
+
 /// Brings a window that is shown to the front, and the keyboard to it.
 pub fn come_forward(window: &Window) {
     if !cfg!(feature = "stand-in") {
@@ -83,10 +95,29 @@ pub fn come_forward(window: &Window) {
     }
 }
 
-/// As if somebody had pressed the green button: then tao knows when it is over. A window that hides before that leaves
-/// an empty black screen behind.
-pub fn leave_the_full_screen(window: &Window) {
-    ns(window).toggleFullScreen(None);
+/// Whether a window fills the screen and has to leave that before it hides: otherwise an empty black screen stays
+/// behind. It leaves as if somebody had pressed the green button, so tao knows when it is over.
+pub fn leaves_the_full_screen_first(window: &Window) -> bool {
+    let fills = window.fullscreen().is_some();
+    if fills {
+        ns(window).toggleFullScreen(None);
+    }
+    fills
+}
+
+pub fn screen(of: MonitorHandle) -> Screen {
+    let scale = of.scale_factor();
+    let (at, size): (LogicalPosition<f64>, LogicalSize<f64>) = (of.position().to_logical(scale), of.size().to_logical(scale));
+    Screen { at: Point { x: at.x, y: at.y }, size: Size { width: size.width, height: size.height }, scale: 1.0 }
+}
+
+pub fn put_at(window: &Window, at: Point) {
+    window.set_outer_position(LogicalPosition::new(at.x, at.y));
+}
+
+pub fn place_of(window: &Window) -> Option<Point> {
+    let at: LogicalPosition<f64> = window.outer_position().ok()?.to_logical(window.scale_factor());
+    Some(Point { x: at.x, y: at.y })
 }
 
 /// Where a window goes that has no place of its own.
@@ -135,15 +166,6 @@ fn alert(text: &str, mtm: MainThreadMarker) -> Retained<NSAlert> {
     #[cfg(feature = "stand-in")]
     stand_in::unseen(&alert.window());
     alert
-}
-
-/// The first line or the question itself is set in bold, the rest stands below.
-fn split(text: &str) -> (&str, &str) {
-    let text = text.trim();
-    let line = text.find('\n').unwrap_or(text.len());
-    let question = text.find("? ").map_or(text.len(), |at| at + 1);
-    let (first, rest) = text.split_at(line.min(question));
-    (first, rest.trim())
 }
 
 /// `alert()` of the page.
@@ -444,23 +466,5 @@ pub mod stand_in {
 
     fn all_in(view: &NSView) -> Vec<Retained<NSView>> {
         view.subviews().iter().flat_map(|view| all_in(&view).into_iter().chain([view])).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_question_is_set_apart_from_the_rest() {
-        for (text, question, rest) in [
-            ("Delete this message?", "Delete this message?", ""),
-            ("Delete the event \"x\"? This cannot be undone.", "Delete the event \"x\"?", "This cannot be undone."),
-            ("Two lines\nSecond? Yes.", "Two lines", "Second? Yes."),
-            ("  No question. Two sentences.  ", "No question. Two sentences.", ""),
-            ("", "", ""),
-        ] {
-            assert_eq!(split(text), (question, rest), "{text}");
-        }
     }
 }
