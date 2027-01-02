@@ -77,6 +77,12 @@ const writes = (home) => {
   writeFileSync(`${FOLDER}/zekktris-desktop.json`, JSON.stringify({ serverUrl: home.origin, windowBounds: BOUNDS }));
 };
 
+/** The button of the window has more words behind a line. */
+const ICON = '^Zekktris(?! -)';
+const MENU = '^#32768';
+/** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
+const ARROW = 'Hidden Icons|Chevron';
+
 before(async () => {
   assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this computer');
   // A program that was stopped by force leaves its icon until the mouse comes by, and other tests do that to the app.
@@ -150,11 +156,6 @@ test('a double click brings it to the front, and its page gets the keys', { time
 
 // ── The icon beside the clock ──
 
-/** The button of the window has more words behind a line. */
-const ICON = '^Zekktris(?! -)';
-const MENU = '^#32768';
-/** Windows keeps a new icon behind this small arrow. Its name has changed with Windows 11. */
-const ARROW = 'Hidden Icons|Chevron';
 /** What the right mouse button opens above the taskbar. */
 const LIST = 'Jump List|CoreWindow|Popup|Xaml';
 /** Gives the window that the icon is in. */
@@ -165,6 +166,14 @@ async function icon() {
   await hand('sweep', 'Overflow', ICON);
   await wait(500);
   return 'Overflow';
+}
+/** Opens its menu. Windows moves a new icon to another place after a while, and then the click meets its neighbour. */
+async function openMenu() {
+  for (let time = 1; ; time++) {
+    const is = await hand('click', await icon(), ICON, 'right');
+    if (time === 3 || (await there(MENU, '^Open Zekktris$'))) return is;
+    keys('{ESC}{ESC}');
+  }
 }
 
 app('the icon beside the clock leads back to the window, and its menu ends the app', async (app) => {
@@ -182,7 +191,7 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.match(await hand('click', place, ICON), /3 unread/);
   await until('the window is back', () => inFront(app));
 
-  const [x, , wide] = at(await hand('click', await icon(), ICON, 'right'));
+  const [x, , wide] = at(await openMenu());
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
   const menu = await hand('list', MENU);
@@ -214,8 +223,7 @@ app('the button in the taskbar opens the window too', async (app) => {
 app('the log opens in the editor of Windows', async (app) => {
   // A window that comes to the front closes the menu of another one.
   await until('it is in front', () => inFront(app));
-  await wait(500);
-  await hand('click', await icon(), ICON, 'right');
+  await openMenu();
   await hand('click', MENU, '^Change server');
   await hand('click', OWN, '^Open the log$');
   await hand('find', '^Notepad', 'log');
