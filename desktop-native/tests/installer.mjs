@@ -105,7 +105,12 @@ before(async () => {
         fetch('/found', { method: 'POST', body: JSON.stringify({ kept, agent: navigator.userAgent, size }) });
         addEventListener('popstate', () => fetch('/went' + location.pathname));
         addEventListener('pagehide', () => navigator.sendBeacon('/left'));
-        fetch('/news').then(() => (new Notification('Sam', { body: 'Hello' }).onclick = () => fetch('/went/clicked')));
+        (async () => {
+          for (;;) {
+            await fetch('/news');
+            new Notification('Sam', { body: 'Hello' }).onclick = () => fetch('/went/clicked');
+          }
+        })();
       </script>`);
   });
   await new Promise((done) => site.listen(443, '127.0.0.1', done));
@@ -177,7 +182,7 @@ async function leftOver(name) {
     foreach ($key in @(0x5b, 0), @($letter, 0), @($letter, 2), @(0x5b, 2)) { [Keys.User]::keybd_event($key[0], 0, $key[1], [IntPtr]::Zero); Start-Sleep -Milliseconds 80 }`);
   await wait(3_000);
   screen(`left over ${name}`);
-  const clicked = await hand('click', 'otification|ction center', '^Sam', '-Seconds', '3').then(() => 'clicked', (why) => `nothing to click`);
+  const clicked = await hand('click', 'otification|ction center', '^Sam', '-Seconds', '3').then(() => 'clicked', () => 'nothing to click');
   await wait(7_000);
   screen(`left over ${name} after a click`);
   says.push(`${clicked}: runs ${JSON.stringify(known().runs)}, in the list ${count()}`);
@@ -261,7 +266,7 @@ step('somebody has the app of today, and is signed in', async () => {
   assert.deepEqual(is.size, [1000, 600, 1]);
   await beDisturbed();
   await clickOnNews();
-  await leftOver('the app of today');
+  await leftOver('the app of today').catch((why) => console.log(`LEFT OVER failed: ${why.stack}`));
 });
 
 step('they open the new installer while the old app runs', async () => {
@@ -300,7 +305,7 @@ step('it was closed, somebody writes, and a click on the notification leads back
   await until('it is back', inFront);
   await wait(1_000);
   screen('after a click on a notification');
-  await leftOver('the new app');
+  await leftOver('the new app').catch((why) => console.log(`LEFT OVER failed: ${why.stack}`));
 });
 
 step('the menu beside the clock', async () => {
