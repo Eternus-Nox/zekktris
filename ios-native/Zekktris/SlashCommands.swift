@@ -15,6 +15,20 @@ struct CommandReceipt: Codable {
     let commandName: String
 }
 
+/// What /shrug writes. Its signs mean something in Markdown, where it would lose an arm.
+enum Shrug {
+    static let text = "¯\\_(ツ)_/¯"
+    /// Takes its place while the rest is read. Nobody can type this sign.
+    private static let stand = "\u{F8FD}"
+
+    static func kept(in markdown: String, _ read: (String) -> AttributedString) -> AttributedString {
+        guard markdown.contains(text) else { return read(markdown) }
+        var result = read(markdown.replacingOccurrences(of: text, with: stand))
+        while let place = result.range(of: stand) { result.characters.replaceSubrange(place, with: text) }
+        return result
+    }
+}
+
 /// "/" in a chat's text box: the app's own commands, which only change the
 /// text, and those of a server's bots, which go to the bot instead of into the
 /// channel. The website's are in apps/web/src/lib/botCommands.ts and
@@ -26,7 +40,7 @@ enum SlashCommands {
     }
     static let own: [Own] = [
         .init(name: "me", usage: "/me <action>", description: "Send an action — *you wave*"),
-        .init(name: "shrug", usage: "/shrug [text]", description: "Append ¯\\_(ツ)_/¯"),
+        .init(name: "shrug", usage: "/shrug [text]", description: "Append \(Shrug.text)"),
         .init(name: "tableflip", usage: "/tableflip [text]", description: "Append (╯°□°)╯︵ ┻━┻"),
         .init(name: "unflip", usage: "/unflip [text]", description: "Append ┬─┬ ノ( ゜-゜ノ)"),
         .init(name: "spoiler", usage: "/spoiler <text>", description: "Hide text behind a spoiler"),
@@ -86,7 +100,7 @@ enum SlashCommands {
         func after(_ sign: String) -> String { arg.isEmpty ? sign : "\(arg) \(sign)" }
         switch body[..<end].lowercased() {
         case "me": return arg.isEmpty ? input : "*\(speaker) \(arg)*"
-        case "shrug": return after("¯\\_(ツ)_/¯")
+        case "shrug": return after(Shrug.text)
         case "tableflip": return after("(╯°□°)╯︵ ┻━┻")
         case "unflip": return after("┬─┬ ノ( ゜-゜ノ)")
         case "spoiler": return arg.isEmpty ? input : "||\(arg)||"

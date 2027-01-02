@@ -24,6 +24,13 @@ class MessageStylesTest {
         assertEquals("<** bold>", read("**bold**"))
     }
 
+    @Test fun `a shrug keeps both arms`() {
+        assertEquals(SHRUG, read(SHRUG))
+        assertEquals("<** no idea $SHRUG> <_ at all>", read("**no idea $SHRUG** _at all_"))
+        assertEquals("_no end $SHRUG", read("_no end $SHRUG"))
+        assertEquals("<_ an end $SHRUG>", read("_an end ${SHRUG}_"))
+    }
+
     @Test fun `styles in styles`() {
         assertEquals("<** a <* b> c> d", read("**a *b* c** d"))
         assertEquals("<* a <** b> c> d", read("*a **b** c* d"))

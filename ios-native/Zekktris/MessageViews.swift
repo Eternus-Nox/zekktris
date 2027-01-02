@@ -2800,6 +2800,7 @@ struct MessageListView: View {
             // regardless of navigation state.
             authorColorRGB: channel.isDM ? nil : store.memberColorRGB(message.authorId ?? message.author?.id ?? ""),
             display: masked(store.display(for: message, in: channel)),
+            forwardedText: message.forwardedFrom.map { maskProfane ? ProfanityFilter.mask($0.content) : $0.content },
             repliedMessage: replied,
             repliedDisplay: replied.map { masked(store.display(for: $0, in: channel)) },
             localEmbeds: store.localEmbeds(for: message.id) ?? [],
@@ -4157,6 +4158,8 @@ struct MessageRowData: Equatable {
     var authorColorRGB: Int?
     /// Decrypted/locked content state (drives the body text vs lock label).
     var display: AppStore.MessageDisplay
+    /// What the message says that this one forwards.
+    var forwardedText: String?
     /// The message this one replies to (for the reply preview), if loaded.
     var repliedMessage: Message?
     /// Display state of `repliedMessage` (so the preview text needs no second
@@ -4817,22 +4820,7 @@ struct MessageRow: View, Equatable {
             // `t` is already profanity-masked upstream in rowData when the viewer
             // is a supervised child with the filter on (baked into the display
             // snapshot so the row's Equatable gate re-renders on toggle).
-            if !t.isEmpty {
-                if let jumbo = emojiOnly(t) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(jumbo.enumerated()), id: \.offset) { _, e in
-                            jumboEmoji(e)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(splitCodeBlocks(t).enumerated()), id: \.offset) { _, block in
-                            blockView(block)
-                        }
-                    }
-                }
-            }
+            messageText(t)
         case .locked:
             Label("Locked", systemImage: "lock.fill")
                 .font(.zkSans(14))
@@ -4841,6 +4829,27 @@ struct MessageRow: View, Equatable {
             Label("Couldn't decrypt", systemImage: "lock.slash")
                 .font(.zkSans(14))
                 .foregroundColor(Theme.ink3)
+        }
+    }
+
+    /// Text with its links, mentions, emoji and code: a message's own, and that of a message it forwards.
+    @ViewBuilder
+    private func messageText(_ t: String, color: Color = Theme.ink1) -> some View {
+        if !t.isEmpty {
+            if let jumbo = emojiOnly(t) {
+                HStack(spacing: 4) {
+                    ForEach(Array(jumbo.enumerated()), id: \.offset) { _, e in
+                        jumboEmoji(e)
+                    }
+                }
+                .padding(.vertical, 2)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(splitCodeBlocks(t).enumerated()), id: \.offset) { _, block in
+                        blockView(block, color: color)
+                    }
+                }
+            }
         }
     }
 
@@ -4880,12 +4889,12 @@ struct MessageRow: View, Equatable {
     }
 
     @ViewBuilder
-    private func blockView(_ block: ContentBlock) -> some View {
+    private func blockView(_ block: ContentBlock, color: Color) -> some View {
         switch block {
         case .text(let tt):
             inlineText(tt)
                 .font(.zkSans(15))
-                .foregroundColor(Theme.ink1)
+                .foregroundColor(color)
                 .tint(Theme.accent)
                 .fixedSize(horizontal: false, vertical: true)
                 .environment(\.openURL, linkOpenURL())
@@ -5277,15 +5286,12 @@ struct MessageRow: View, Equatable {
                         .foregroundColor(Theme.ink3)
                         .lineLimit(1)
                 }
-                if fwd.content.isEmpty {
+                if let text = data.forwardedText, !text.isEmpty {
+                    messageText(text, color: Theme.ink2)
+                } else {
                     Text("[unavailable]")
                         .font(.zkSans(14)).italic()
                         .foregroundColor(Theme.ink4)
-                } else {
-                    Text(fwd.content)
-                        .font(.zkSans(14))
-                        .foregroundColor(Theme.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -6661,11 +6667,11 @@ func markdownAttributed(_ string: String) -> AttributedString {
         interpretedSyntax: .inlineOnlyPreservingWhitespace,
         failurePolicy: .returnPartiallyParsedIfPossible
     )
-    let result: AttributedString
-    if let attributed = try? AttributedString(markdown: string, options: options) {
-        result = MarkdownLinks.gate(attributed)
-    } else {
-        result = AttributedString(string)
+    let result = Shrug.kept(in: string) { string in
+        guard let attributed = try? AttributedString(markdown: string, options: options) else {
+            return AttributedString(string)
+        }
+        return MarkdownLinks.gate(attributed)
     }
     markdownCache.setObject(AttributedStringBox(result), forKey: key)
     return result

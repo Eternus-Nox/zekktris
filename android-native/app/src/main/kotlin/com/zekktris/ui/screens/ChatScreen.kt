@@ -2893,7 +2893,10 @@ private fun MessageRow(
                         if (disappears) DisappearingBadge(Modifier.align(Alignment.CenterVertically).padding(start = 4.dp))
                     }
                 }
-                msg.forwardedFrom?.let { ForwardedBlock(it) }
+                msg.forwardedFrom?.let { fwd ->
+                    val said = remember(fwd.content, maskProfane) { if (maskProfane) ProfanityFilter.mask(fwd.content) else fwd.content }
+                    ForwardedBlock(fwd, said, mentionResolve, emojiUrl)
+                }
                 if (msg.content.isNotBlank()) {
                     // E2EE: decrypt when unlocked, else a lock tombstone; plain
                     // content passes through unchanged. Memoized on (content, unlock)
@@ -3063,10 +3066,11 @@ private fun openLink(handler: UriHandler, url: String) {
     if (url.startsWith("http://") || url.startsWith("https://")) runCatching { handler.openUri(url) }
 }
 
-/** "Forwarded from X in #Y" snapshot block, above the message body. */
+/** "Forwarded from X in #Y" snapshot block, above the message body. [said]: its text, as this person may see it. */
 @Composable
-private fun ForwardedBlock(fwd: ForwardSource) {
+private fun ForwardedBlock(fwd: ForwardSource, said: String, resolve: (Char, String) -> String, emojiUrl: (String) -> String?) {
     val p = ZkTheme.palette
+    val links = LocalUriHandler.current
     val who = fwd.author?.bestName ?: "Unknown"
     val where = fwd.channel?.name?.let { "#$it" } ?: "a channel"
     Row(Modifier.padding(vertical = 2.dp).height(IntrinsicSize.Min)) {
@@ -3077,10 +3081,10 @@ private fun ForwardedBlock(fwd: ForwardSource) {
                 color = ZkInk.ink3, fontFamily = ZkSans, fontSize = 11.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (fwd.content.isBlank()) {
+            if (said.isBlank()) {
                 Text("[unavailable]", color = ZkInk.ink4, fontFamily = ZkSans, fontStyle = FontStyle.Italic, fontSize = 14.sp, modifier = Modifier.padding(top = 1.dp))
             } else {
-                Text(fwd.content, color = ZkInk.ink2, fontFamily = ZkSans, fontSize = 14.sp, modifier = Modifier.padding(top = 1.dp))
+                MessageContent(said, resolve, emojiUrl, onLink = { openLink(links, it) }, Modifier.padding(top = 1.dp), color = ZkInk.ink2)
             }
         }
     }

@@ -34,7 +34,7 @@ object SlashCommands {
 
     val own = listOf(
         Own("me", "/me <action>", "Send an action — *you wave*"),
-        Own("shrug", "/shrug [text]", "Append ¯\\_(ツ)_/¯"),
+        Own("shrug", "/shrug [text]", "Append $SHRUG"),
         Own("tableflip", "/tableflip [text]", "Append (╯°□°)╯︵ ┻━┻"),
         Own("unflip", "/unflip [text]", "Append ┬─┬ ノ( ゜-゜ノ)"),
         Own("spoiler", "/spoiler <text>", "Hide text behind a spoiler"),
@@ -78,7 +78,7 @@ object SlashCommands {
         fun after(sign: String) = if (arg.isEmpty()) sign else "$arg $sign"
         return when (name.lowercase()) {
             "me" -> if (arg.isEmpty()) input else "*$speaker $arg*"
-            "shrug" -> after("¯\\_(ツ)_/¯")
+            "shrug" -> after(SHRUG)
             "tableflip" -> after("(╯°□°)╯︵ ┻━┻")
             "unflip" -> after("┬─┬ ノ( ゜-゜ノ)")
             "spoiler" -> if (arg.isEmpty()) input else "||$arg||"

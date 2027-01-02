@@ -36,6 +36,7 @@
  */
 
 import type { MouseEvent, ReactNode } from 'react';
+import { SHRUG } from './slashCommands';
 import type { Channel, GuildEmoji, PublicUser } from '@zekktris/client';
 
 interface RenderContext {
@@ -78,6 +79,7 @@ const INLINE_PATTERN = new RegExp(
     '(@everyone|@here)',             // 9: mass mention
     '(:[a-z0-9_]{2,32}:)',           // 10: :emoji:
     '(https?:\\/\\/[^\\s<>"]+)',     // 11: url
+    SHRUG.replace(/\W/g, '\\$&'),     // what /shrug writes: its signs are no marks
   ].join('|'),
   'g',
 );
@@ -332,6 +334,8 @@ function RenderInline({
           {m[11]}
         </a>,
       );
+    } else {
+      out.push(m[0]);
     }
   }
   if (cursor < content.length) {

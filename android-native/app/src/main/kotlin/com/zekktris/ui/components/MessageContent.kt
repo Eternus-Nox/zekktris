@@ -77,6 +77,7 @@ fun MessageContent(
     emojiUrl: (String) -> String?,
     onLink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    color: Color = ZkInk.ink1,
 ) {
     val p = ZkTheme.palette
     // Parsing is pure but was re-running for every visible row on every
@@ -112,7 +113,7 @@ fun MessageContent(
                     } else {
                         Text(
                             rendered.annotated,
-                            color = ZkInk.ink1,
+                            color = color,
                             fontFamily = if (jumbo) FontFamily.Default else ZkSans,
                             fontSize = if (jumbo) 34.sp else 15.sp,
                             inlineContent = inline,

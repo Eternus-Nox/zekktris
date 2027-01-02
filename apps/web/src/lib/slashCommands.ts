@@ -27,7 +27,7 @@
 /** What a bot can't have: these turn into text here, whatever the bots of a server are called. */
 export const OWN_COMMANDS: ReadonlySet<string> = new Set(['me', 'shrug', 'tableflip', 'unflip', 'spoiler']);
 
-const SHRUG = '¯\\_(ツ)_/¯';
+export const SHRUG = '¯\\_(ツ)_/¯';
 const TABLEFLIP = '(╯°□°)╯︵ ┻━┻';
 const UNFLIP = '┬─┬ ノ( ゜-゜ノ)';
 

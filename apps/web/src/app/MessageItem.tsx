@@ -499,9 +499,10 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
   // change anything we read. We memoise it behind a signature covering
   // exactly what a mentioned channel contributes to the render: its id, its
   // owning guild (for the click target) and its name (for the chip label).
+  const forwardedText = message.forwardedFrom?.content ?? '';
   const mentionedChannelIds = useMemo(
-    () => channelMentionIds(displayContent),
-    [displayContent],
+    () => channelMentionIds(`${displayContent}\n${forwardedText}`),
+    [displayContent, forwardedText],
   );
   const mentionedChannelsCache = useRef<{ sig: string; value: Record<string, MentionedChannel> }>({
     sig: '',
@@ -584,14 +585,8 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
   // The deps are `displayContent` (decrypted text for E2EE messages
   // or raw content otherwise) and `renderCtx` (memoized just above),
   // so this memo bails on the common no-content-change render.
-  const renderedContent = useMemo(
-    () =>
-      renderMessageContent(
-        filterProfanity ? maskProfanity(displayContent) : displayContent,
-        renderCtx,
-      ),
-    [displayContent, renderCtx, filterProfanity],
-  );
+  const render = (text: string) => renderMessageContent(filterProfanity ? maskProfanity(text) : text, renderCtx);
+  const renderedContent = useMemo(() => render(displayContent), [displayContent, renderCtx, filterProfanity]);
 
   async function saveEdit() {
     const trimmed = editText.trim();
@@ -1199,7 +1194,7 @@ function MessageItemBase({ message, continuation, selfId, onReply, channel, show
           )
         )}
         <MessageEmbeds embeds={message.embeds && message.embeds.length > 0 ? message.embeds : e2eeEmbeds} />
-        {message.forwardedFrom && <ForwardedMessageBlock source={message.forwardedFrom} />}
+        {message.forwardedFrom && <ForwardedMessageBlock source={message.forwardedFrom} render={render} />}
         {message.poll && (
           <PollMessage
             channelId={message.channelId}
