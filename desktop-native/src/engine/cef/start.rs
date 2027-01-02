@@ -1,6 +1,6 @@
 //! How Chromium starts. It works with several processes, and each of them is this same program once more.
 
-use super::inside::Inside;
+use super::inside::{Inside, Pages};
 use crate::frame::event_loop;
 use crate::system;
 use cef::args::Args;
@@ -17,7 +17,7 @@ pub fn other_processes() {
     // Before anything else is asked of Chromium's library, it has to hear for which version of it this was written.
     api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
-    let code = execute_process(Some(args.as_main_args()), Some(&mut Program::new(vec![], String::new())), null_mut());
+    let code = execute_process(Some(args.as_main_args()), Some(&mut Program::new(vec![], String::new(), Pages::default())), null_mut());
     if code >= 0 {
         process::exit(code);
     }
@@ -47,7 +47,7 @@ pub fn begin(data: &Path, server: &str) {
         disable_signal_handlers: 1,
         ..Default::default()
     };
-    let mut program = Program::new(switches(server, system::is_wayland()), server.to_owned());
+    let mut program = Program::new(switches(server, system::is_wayland()), server.to_owned(), Pages::default());
     let args = Args::new();
     if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut program), null_mut()) != 1 {
         system::no_web_view::<()>(format!("It says {}.", get_exit_code()));
@@ -141,6 +141,7 @@ wrap_app! {
     struct Program {
         switches: Vec<Switch>,
         server: String,
+        pages: Pages,
     }
 
     impl App {
@@ -165,8 +166,9 @@ wrap_app! {
             Some(First::new(self.server.clone()))
         }
 
+        /// Chromium asks for it again whenever something happens to a page, so what is known of the pages stays here.
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
-            Some(Inside::new(Default::default()))
+            Some(Inside::new(self.pages.clone()))
         }
     }
 }

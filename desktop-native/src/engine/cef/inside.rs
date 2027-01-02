@@ -24,7 +24,7 @@ pub struct Page {
     shares: Option<(V8Context, V8Value)>,
 }
 
-type Pages = Rc<RefCell<HashMap<c_int, Page>>>;
+pub type Pages = Rc<RefCell<HashMap<c_int, Page>>>;
 
 wrap_render_process_handler! {
     pub struct Inside {
