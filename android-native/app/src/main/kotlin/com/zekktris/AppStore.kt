@@ -172,9 +172,9 @@ data class PendingShare(
     val id: String = UUID.randomUUID().toString(),
 )
 
-/** Where a picture goes: to you, or to the server [guildId]; as the profile
- *  (server) picture, or as the banner. */
-data class PictureSpot(val guildId: String?, val banner: Boolean)
+/** Where a picture goes: to you, to the server [guildId] or to your bot [botId];
+ *  as the profile (server) picture, or as the banner, which bots don't have. */
+data class PictureSpot(val guildId: String?, val banner: Boolean, val botId: String? = null)
 
 // A single immutable snapshot the whole UI observes (Compose-friendly).
 data class AppState(
@@ -1205,6 +1205,19 @@ class AppStore(
         Result.success(Unit)
     } catch (e: Exception) {
         Result.failure(e)
+    }
+
+    private fun replaceBot(now: com.zekktris.data.model.Bot) =
+        _state.update { it.copy(bots = it.bots.map { b -> if (b.id == now.id) now else b }) }
+
+    /** Its letters are shown again. Null once it is gone, else why it isn't. */
+    suspend fun removeBotPicture(botId: String): String? = try {
+        replaceBot(api.removeBotAvatar(botId))
+        null
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        uploadFailureReason(e)
     }
 
     suspend fun addBotToGuild(guildId: String, botId: String): Result<Unit> =
@@ -2751,7 +2764,9 @@ class AppStore(
         return try {
             val file = read()
             if (_state.value.me?.id != whose) return null // Nobody waits for it any more.
-            if (spot.guildId == null) {
+            if (spot.botId != null) {
+                replaceBot(api.uploadBotAvatar(spot.botId, file.filename, file.mime, file.bytes))
+            } else if (spot.guildId == null) {
                 val send = if (spot.banner) api::uploadMyBanner else api::uploadMyAvatar
                 val saved = send(file.filename, file.mime, file.bytes)
                 // One that moves can take a while. The other picture may have

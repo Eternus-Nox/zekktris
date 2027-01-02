@@ -1,5 +1,6 @@
 package com.zekktris.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,9 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,7 +32,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -37,12 +44,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zekktris.AppState
 import com.zekktris.AppStore
+import com.zekktris.PictureSpot
 import com.zekktris.data.model.Bot
 import com.zekktris.ui.components.Avatar
 import com.zekktris.ui.components.FilledTextField
 import com.zekktris.ui.components.PrimaryButton
 import com.zekktris.ui.components.ScreenScaffold
 import com.zekktris.ui.components.SectionLabel
+import com.zekktris.ui.components.rememberPicturePicker
 import com.zekktris.ui.theme.ZkInk
 import com.zekktris.ui.theme.ZkSans
 import com.zekktris.ui.theme.ZkStatus
@@ -158,7 +167,7 @@ private fun BotCard(store: AppStore, state: AppState, bot: Bot, onToken: (String
 
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.bg2).padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Avatar(url = bot.avatarUrl, name = bot.name, size = 36.dp)
+            BotPicture(store, state, bot)
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(bot.name, color = ZkInk.ink1, fontFamily = ZkSans, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -179,6 +188,17 @@ private fun BotCard(store: AppStore, state: AppState, bot: Bot, onToken: (String
                 }
             }
             Chip(if (showEvents) "Events ▲" else "Events") { showEvents = !showEvents; showServers = false }
+        }
+        if (bot.avatarUrl != null) {
+            val ctx = LocalContext.current.applicationContext
+            Spacer(Modifier.height(8.dp))
+            Chip("Remove picture", enabled = !busy) {
+                busy = true
+                scope.launch {
+                    store.removeBotPicture(bot.id)?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
+                    busy = false
+                }
+            }
         }
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (ownedGuilds.isNotEmpty()) {
@@ -234,6 +254,34 @@ private fun BotCard(store: AppStore, state: AppState, bot: Bot, onToken: (String
                 }
             }
         }
+    }
+}
+
+/** It is its own button: a tap chooses another one. */
+@Composable
+private fun BotPicture(store: AppStore, state: AppState, bot: Bot) {
+    val p = ZkTheme.palette
+    val spot = PictureSpot(guildId = null, banner = false, botId = bot.id)
+    val pick = rememberPicturePicker(store, spot)
+    val uploading = spot in state.picturesUploading
+    Box(
+        Modifier.size(48.dp).clickable(
+            enabled = !uploading, onClickLabel = "Change picture", role = Role.Button,
+            interactionSource = null, indication = null, onClick = pick,
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Avatar(url = bot.avatarUrl, name = bot.name, size = 44.dp, toneId = bot.id)
+        if (uploading) {
+            Box(Modifier.size(44.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.5f)), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+            }
+        }
+        Icon(
+            Icons.Filled.PhotoCamera, null, tint = Color.White,
+            modifier = Modifier.align(Alignment.BottomEnd).size(18.dp).clip(CircleShape).background(p.bg2)
+                .padding(2.dp).clip(CircleShape).background(p.accent).padding(2.5.dp),
+        )
     }
 }
 

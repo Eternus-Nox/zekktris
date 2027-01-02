@@ -773,6 +773,9 @@ class ApiClient(private val cookies: PersistentCookieStorage, private val app: S
         }.decodeOrThrow<com.zekktris.data.model.GuildFoldersWrap>().folders
 
     private suspend fun uploadImage(path: String, filename: String, mime: String, bytes: ByteArray): SelfUser =
+        sendImage(path, filename, mime, bytes).decodeOrThrow<UserWrap>().user
+
+    private suspend fun sendImage(path: String, filename: String, mime: String, bytes: ByteArray): HttpResponse =
         authorized(HttpMethod.Post, path) {
             uploadTimeout()
             setBody(
@@ -788,7 +791,7 @@ class ApiClient(private val cookies: PersistentCookieStorage, private val app: S
                     },
                 ),
             )
-        }.decodeOrThrow<UserWrap>().user
+        }
 
     suspend fun uploadMyAvatar(filename: String, mime: String, bytes: ByteArray): SelfUser =
         uploadImage("/users/@me/avatar", filename, mime, bytes)
@@ -1701,6 +1704,16 @@ class ApiClient(private val cookies: PersistentCookieStorage, private val app: S
     suspend fun regenerateBotToken(botId: String): String =
         authorized(HttpMethod.Post, "/users/@me/bots/$botId/token")
             .decodeOrThrow<com.zekktris.data.model.BotTokenResponse>().token
+
+    /** Another picture for one of your bots, cut and shrunk like a person's. */
+    suspend fun uploadBotAvatar(botId: String, filename: String, mime: String, bytes: ByteArray): com.zekktris.data.model.Bot =
+        sendImage("/users/@me/bots/$botId/avatar", filename, mime, bytes).decodeOrThrow<com.zekktris.data.model.BotWrap>().bot
+
+    suspend fun removeBotAvatar(botId: String): com.zekktris.data.model.Bot =
+        authorized(HttpMethod.Patch, "/users/@me/bots/$botId") {
+            contentType(ContentType.Application.Json)
+            setBody(buildJsonObject { put("avatarUrl", JsonNull) }.toString())
+        }.decodeOrThrow<com.zekktris.data.model.BotWrap>().bot
 
     suspend fun deleteBot(botId: String) {
         authorized(HttpMethod.Delete, "/users/@me/bots/$botId") {}
