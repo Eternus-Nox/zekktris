@@ -1,0 +1,66 @@
+/*
+ * Runs before the website's own scripts, in every page that opens in the main window (bridge.rs puts it together).
+ * It gives the website `window.zekktris`: the ten names of the Electron app, in the same shapes
+ * (desktop/src/preload.ts). The website asks for nothing else, whichever of the two apps it runs in.
+ *
+ * `app` holds what stays the same while the app runs, `send` hands one text to the program.
+ */
+(app, send) => {
+  'use strict';
+  // A frame, or a page of another address, gets nothing.
+  if (window.top !== window || location.origin !== app.origin) return;
+
+  // What this engine offers although it can't work in an app. The website hides its buttons when a name is missing.
+  for (const name of app.missing) delete window[name];
+
+  const tell = (ask, more) => send(JSON.stringify({ ask, ...more }));
+
+  // The program answers through an event of the window: a script is the only way from it into the page. The page
+  // could make one up, and would fool nobody but itself.
+  const words = new EventTarget();
+  window.addEventListener('zekktris-desktop', (e) => {
+    words.dispatchEvent(new CustomEvent(e.detail.word, { detail: e.detail.value }));
+  });
+  const on = (word) => (listener) => {
+    const own = (e) => listener(e.detail);
+    words.addEventListener(word, own);
+    return () => words.removeEventListener(word, own);
+  };
+  const ask = (word) => () =>
+    new Promise((resolve) => {
+      words.addEventListener(`${word} now`, (e) => resolve(e.detail), { once: true });
+      tell(word);
+    });
+
+  // A link leads to another place in the website. Its router hears `popstate`; loading the page anew would end a call.
+  on('go')((route) => {
+    history.pushState(null, '', route);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+
+  Object.defineProperty(window, 'zekktris', {
+    value: Object.freeze({
+      isDesktop: true,
+      setAppIcon: (icons) =>
+        tell('icons', typeof icons === 'string' ? { window: icons } : { window: icons?.window, tray: icons?.tray }),
+      setCallActive: (active) => tell('call', { on: active === true }),
+      getOnScreen: ask('onScreen'),
+      onOnScreenChange: on('onScreen'),
+      getIdleState: ask('idle'),
+      onIdleStateChange: on('idle'),
+      onDownloadProgress: on('download'),
+      getServer: () => Promise.resolve({ ...app.server }),
+      openServerPicker: () => tell('servers'),
+    }),
+  });
+
+  // Apple's menu belongs to a browser: reload, open in a new window, save the picture. It stays where somebody writes
+  // or has selected text.
+  if (app.menuForTextOnly) {
+    const written = 'textarea, input:not([type=button], [type=submit], [type=checkbox], [type=radio], [type=range], [type=file])';
+    const aboutText = (at) =>
+      at instanceof Element &&
+      (at.matches(written) || at.isContentEditable || (String(getSelection()) !== '' && !at.closest('a[href], img, video')));
+    window.addEventListener('contextmenu', (e) => aboutText(e.target) || e.preventDefault(), true);
+  }
+}

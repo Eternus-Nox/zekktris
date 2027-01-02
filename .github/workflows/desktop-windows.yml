@@ -1,0 +1,80 @@
+# Builds the desktop app on one of GitHub's Windows computers and tries it there. What it saw (pictures, logs) is kept
+# for a week under "Artifacts".
+name: Desktop app on Windows
+
+on:
+  push:
+    branches: [desktop-in-rust]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: desktop-native
+    env:
+      RUST: 1.100.1
+      SEEN: ${{ github.workspace }}\seen
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What kind of computer this is
+        run: |
+          New-Item -ItemType Directory -Force $env:SEEN | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          & {
+            (Get-CimInstance Win32_OperatingSystem).Caption
+            [Environment]::OSVersion.VersionString
+            "interactive: $([Environment]::UserInteractive), session $((Get-Process -Id $PID).SessionId)"
+            [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "screen $($_.Bounds), without the taskbar $($_.WorkingArea)" }
+            Get-CimInstance Win32_VideoController | ForEach-Object { "picture: $($_.Name)" }
+            Get-CimInstance Win32_SoundDevice | ForEach-Object { "sound: $($_.Name)" }
+            "WebView2 $((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv)"
+            "Chrome $((Get-Item "$env:ProgramFiles\Google\Chrome\Application\chrome.exe").VersionInfo.ProductVersion)"
+            "Node $(node --version)"
+          } *>&1 | Tee-Object "$env:SEEN\computer.txt"
+          $all = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $picture = New-Object System.Drawing.Bitmap $all.Width, $all.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen($all.Location, [System.Drawing.Point]::Empty, $all.Size)
+          $picture.Save("$env:SEEN\screen.png")
+
+      - name: Get Rust
+        run: |
+          rustup toolchain install $env:RUST --profile minimal --no-self-update
+          rustup default $env:RUST
+
+      - name: Take out what an earlier run has built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~\.cargo\registry
+            desktop-native\target
+          key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+
+      - name: Tests without a window
+        run: cargo test --lib --locked
+
+      - name: Tests of the start script
+        if: always()
+        run: node --test tests/page.test.mjs
+
+      - name: Keep what was seen
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seen
+          path: seen
+          retention-days: 7

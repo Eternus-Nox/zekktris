@@ -1,0 +1,271 @@
+//! Between the program and its pages: what the website may ask for, what it is told, and the scripts that carry both.
+//! A page can't give the program a path, a command or an address to open: there is no message for it.
+
+use crate::{downloads, server, trust};
+use serde_json::{Value, json};
+
+/// What the website asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    Icons(Icons),
+    /// A call begins or ends.
+    Call(bool),
+    /// The window in which somebody chooses a server.
+    Servers,
+    /// Whether the window can be seen right now.
+    OnScreen,
+    /// Whether the computer is left alone right now.
+    Idle,
+}
+
+/// The app's icon in the colours of the theme: PNGs as `data:` addresses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Icons {
+    pub window: Option<String>,
+    pub tray: Option<String>,
+}
+
+/// Who sent a message, by the word of the engine. A page can't fake that.
+pub struct Sender<'a> {
+    pub origin: &'a str,
+    pub main_frame: bool,
+}
+
+/// Two icons need a few kilobytes. Nobody needs more than this.
+const LONGEST: usize = 1_000_000;
+
+/// Reads a message of the website. Anything from elsewhere, too long or unknown is dropped.
+pub fn asked(text: &str, from: &Sender, server: &str) -> Option<Ask> {
+    if !from.main_frame || !trust::same_origin(from.origin, server) {
+        return None;
+    }
+    let message = read(text)?;
+    Some(match message["ask"].as_str()? {
+        "icons" => Ask::Icons(Icons { window: png(&message["window"]), tray: png(&message["tray"]) }),
+        "call" => Ask::Call(message["on"].as_bool()?),
+        "servers" => Ask::Servers,
+        "onScreen" => Ask::OnScreen,
+        "idle" => Ask::Idle,
+        _ => return None,
+    })
+}
+
+fn read(text: &str) -> Option<Value> {
+    if text.len() > LONGEST { None } else { serde_json::from_str(text).ok() }
+}
+
+fn png(value: &Value) -> Option<String> {
+    value.as_str().filter(|address| address.starts_with("data:image/png;base64,")).map(str::to_owned)
+}
+
+/// What the page is told.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    /// It changed, or (`now`) the page asked.
+    OnScreen { is: bool, now: bool },
+    Idle { is: bool, now: bool },
+    Download { id: u64, file: downloads::File, state: downloads::State },
+    /// A link leads to this place in the website.
+    Go(String),
+}
+
+impl Word {
+    /// The script that tells it. `page.js` listens.
+    pub fn script(&self) -> String {
+        let (word, value) = match self {
+            Word::OnScreen { is, now } => (if *now { "onScreen now" } else { "onScreen" }, json!(is)),
+            Word::Idle { is, now } => (if *now { "idle now" } else { "idle" }, json!(is)),
+            Word::Download { id, file, state } => {
+                let downloads::File { name, received, total } = file;
+                let id = format!("dl-{id}");
+                let state = state.name();
+                ("download", json!({ "id": id, "filename": name, "received": received, "total": total, "state": state }))
+            }
+            Word::Go(route) => ("go", json!(route)),
+        };
+        event(json!({ "word": word, "value": value }))
+    }
+}
+
+/// The event both scripts listen to. JSON is JavaScript as it stands, so nothing in it can end the script.
+fn event(detail: Value) -> String {
+    format!("window.dispatchEvent(new CustomEvent('zekktris-desktop', {{ detail: {detail} }}))")
+}
+
+/// What is different about an engine, for the page.
+pub struct Engine {
+    /// JavaScript: a function that hands one text to the program.
+    pub send: &'static str,
+    /// Names it offers although they can't work in an app.
+    pub missing: &'static [&'static str],
+    /// Its own menu for the right mouse button is only right for text.
+    pub menu_for_text_only: bool,
+    /// Without https it allows no calls and no encryption.
+    pub plain_http_for_text_only: bool,
+}
+
+/// The script that runs before the website's own.
+pub fn start_script(server: &str, engine: &Engine) -> String {
+    let app = json!({
+        "origin": server,
+        "server": { "url": server, "host": server::host(server), "isDefault": server == server::DEFAULT },
+        "missing": engine.missing,
+        "menuForTextOnly": engine.menu_for_text_only,
+    });
+    format!("({})({app}, {});", include_str!("page.js"), engine.send)
+}
+
+/// What the small window asks for, in which somebody chooses a server. It is the app's own page, and the only one that
+/// can change the server: otherwise a server's page could move people to another that looks like it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerAsk {
+    Connect(String),
+    Reset,
+    Close,
+}
+
+pub fn server_asked(text: &str) -> Option<ServerAsk> {
+    let message = read(text)?;
+    Some(match message["ask"].as_str()? {
+        "connect" => ServerAsk::Connect(message["address"].as_str()?.to_owned()),
+        "reset" => ServerAsk::Reset,
+        "close" => ServerAsk::Close,
+        _ => return None,
+    })
+}
+
+/// The server sends the app to another address, and the person has to say what now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moved {
+    pub from: String,
+    /// `None`: it is no address the app can use.
+    pub to: Option<String>,
+}
+
+pub const SERVER_PAGE: &str = include_str!("../pages/server.html");
+
+/// Gives the page of that window `window.zekktrisServer`.
+pub fn server_script(server: &str, moved: Option<&Moved>, engine: &Engine) -> String {
+    let about = json!({
+        "host": server::host(server),
+        "isDefault": server == server::DEFAULT,
+        "moved": moved.map(|m| json!({ "from": server::host(&m.from), "to": m.to })),
+        "plainHttpForTextOnly": engine.plain_http_for_text_only,
+    });
+    format!("window.zekktrisServer = Object.freeze({{ ...{about}, send: {} }});", engine.send)
+}
+
+/// Tells that page why it can't connect.
+pub fn failed_to_connect(why: &str) -> String {
+    event(json!({ "word": "failed", "value": why }))
+}
+
+// What page.js does with all this: tests/page.test.mjs.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVER: &str = "https://chat.example.com";
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgo=";
+    const ENGINE: Engine = Engine {
+        send: "(text) => window.send(text)",
+        missing: &["PublicKeyCredential"],
+        menu_for_text_only: true,
+        plain_http_for_text_only: true,
+    };
+
+    fn from_server(text: &str) -> Option<Ask> {
+        asked(text, &Sender { origin: SERVER, main_frame: true }, SERVER)
+    }
+
+    #[test]
+    fn the_website_can_ask_for_five_things() {
+        assert_eq!(from_server(r#"{"ask":"call","on":true}"#), Some(Ask::Call(true)));
+        assert_eq!(from_server(r#"{"ask":"call","on":false}"#), Some(Ask::Call(false)));
+        assert_eq!(from_server(r#"{"ask":"servers"}"#), Some(Ask::Servers));
+        assert_eq!(from_server(r#"{"ask":"onScreen"}"#), Some(Ask::OnScreen));
+        assert_eq!(from_server(r#"{"ask":"idle"}"#), Some(Ask::Idle));
+        let icons = json!({ "ask": "icons", "window": PNG, "tray": PNG }).to_string();
+        assert_eq!(from_server(&icons), Some(Ask::Icons(Icons { window: Some(PNG.into()), tray: Some(PNG.into()) })));
+    }
+
+    #[test]
+    fn everything_else_is_dropped() {
+        for text in [
+            r#"{"ask":"open","address":"file:///etc/passwd"}"#,
+            r#"{"ask":"connect","address":"evil.test"}"#,
+            r#"{"ask":"call"}"#,
+            r#"{"ask":"call","on":"yes"}"#,
+            r#"{"ask":1}"#,
+            r#"["call"]"#,
+            r#"{"ask":"servers""#,
+            "null",
+            "",
+        ] {
+            assert_eq!(from_server(text), None, "{text}");
+        }
+        let strange = json!({ "ask": "icons", "window": "file:///etc/passwd", "tray": 3 }).to_string();
+        assert_eq!(from_server(&strange), Some(Ask::Icons(Icons { window: None, tray: None })));
+    }
+
+    #[test]
+    fn nobody_but_the_servers_own_page_can_ask() {
+        let servers = r#"{"ask":"servers"}"#;
+        for (origin, main_frame) in [
+            ("https://evil.test", true),
+            ("http://chat.example.com", true),
+            ("https://chat.example.com:8443", true),
+            ("null", true),
+            ("", true),
+            (SERVER, false),
+        ] {
+            assert_eq!(asked(servers, &Sender { origin, main_frame }, SERVER), None, "{origin} {main_frame}");
+        }
+    }
+
+    #[test]
+    fn a_message_has_an_end() {
+        let of_length = |n| format!(r#"{{"ask":"servers","x":"{}"}}"#, "x".repeat(n));
+        assert_eq!(from_server(&of_length(1_000)), Some(Ask::Servers));
+        assert_eq!(from_server(&of_length(LONGEST)), None);
+    }
+
+    #[test]
+    fn a_word_can_hold_anything_and_stays_a_word() {
+        let file = downloads::File { name: "a\"'); alert(1) //\u{2028}</script>.pdf".into(), received: 1, total: 2 };
+        let script = Word::Download { id: 7, file, state: downloads::State::Progressing }.script();
+        let detail = script.strip_prefix("window.dispatchEvent(new CustomEvent('zekktris-desktop', { detail: ").unwrap();
+        let read: Value = serde_json::from_str(detail.strip_suffix(" }))").unwrap()).unwrap();
+        assert_eq!(read["word"], "download");
+        assert_eq!(read["value"]["id"], "dl-7");
+        assert_eq!(read["value"]["filename"], "a\"'); alert(1) //\u{2028}</script>.pdf");
+        assert_eq!(read["value"]["state"], "progressing");
+    }
+
+    #[test]
+    fn the_start_script_knows_its_server() {
+        let script = start_script("http://192.168.1.20:5550", &ENGINE);
+        assert!(script.contains(r#""origin":"http://192.168.1.20:5550""#));
+        assert!(script.contains(r#""host":"192.168.1.20:5550""#) && script.contains(r#""isDefault":false"#));
+        assert!(start_script(server::DEFAULT, &ENGINE).contains(r#""isDefault":true"#));
+    }
+
+    #[test]
+    fn the_server_window_can_ask_for_three_things() {
+        let connect = server_asked(r#"{"ask":"connect","address":"chat.example.com"}"#);
+        assert_eq!(connect, Some(ServerAsk::Connect("chat.example.com".into())));
+        assert_eq!(server_asked(r#"{"ask":"reset"}"#), Some(ServerAsk::Reset));
+        assert_eq!(server_asked(r#"{"ask":"close"}"#), Some(ServerAsk::Close));
+        for text in [r#"{"ask":"connect"}"#, r#"{"ask":"servers"}"#, "x"] {
+            assert_eq!(server_asked(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_server_window_is_told_where_the_server_moved() {
+        let moved = Moved { from: SERVER.into(), to: Some("https://new.example.com".into()) };
+        let script = server_script(SERVER, Some(&moved), &ENGINE);
+        assert!(script.contains(r#""moved":{"from":"chat.example.com","to":"https://new.example.com"}"#), "{script}");
+        assert!(server_script(SERVER, None, &ENGINE).contains(r#""moved":null"#));
+    }
+}

@@ -1,0 +1,149 @@
+// What the start script gives the website, without a browser:  node --test tests/*.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const SCRIPT = readFileSync(new URL('../src/page.js', import.meta.url), 'utf8');
+const SERVER = { url: 'https://chat.example.com', host: 'chat.example.com', isDefault: false };
+const APP = { origin: SERVER.url, server: SERVER, missing: ['PublicKeyCredential'], menuForTextOnly: true };
+
+class PopStateEvent extends Event {}
+
+/** Something in the page. `is`: the selectors it answers to, `inside`: those of what it lies in. */
+class Element {
+  constructor({ is = [], inside = [], isContentEditable = false } = {}) {
+    Object.assign(this, { is, inside, isContentEditable });
+  }
+  matches(selector) { return this.is.some((one) => selector.startsWith(one)); }
+  closest(selector) { return this.inside.some((one) => selector.includes(one)) ? this : null; }
+}
+
+/** A page with the start script in it, and everything it sends to the program. */
+function open({ origin = SERVER.url, frame = false, selected = '', app = APP } = {}) {
+  const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
+  window.top = frame ? {} : window;
+  const visited = [];
+  const history = { pushState: (_state, _title, to) => visited.push(to) };
+  const sent = [];
+  const names = ['window', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent'];
+  const script = Function(...names, `return (${SCRIPT})`)(window, { origin }, history, () => selected, Element, PopStateEvent);
+  script(app, (text) => sent.push(JSON.parse(text)));
+  // As bridge.rs writes it.
+  const hear = (word, value) =>
+    window.dispatchEvent(new CustomEvent('zekktris-desktop', { detail: { word, value } }));
+  return { window, sent, visited, hear, zekktris: window.zekktris };
+}
+
+test('a frame and a page of another address get nothing', () => {
+  for (const where of [{ frame: true }, { origin: 'https://evil.test' }, { origin: 'null' }, { origin: 'http://chat.example.com' }]) {
+    const page = open(where);
+    assert.equal('zekktris' in page.window, false);
+    page.hear('go', '/channel/1');
+    assert.deepEqual([page.sent, page.visited], [[], []]);
+  }
+});
+
+test('the website finds the ten names it knows, and can change none of them', () => {
+  const { window, zekktris } = open();
+  assert.deepEqual(Object.keys(zekktris).sort(), [
+    'getIdleState', 'getOnScreen', 'getServer', 'isDesktop', 'onDownloadProgress', 'onIdleStateChange',
+    'onOnScreenChange', 'openServerPicker', 'setAppIcon', 'setCallActive',
+  ]);
+  assert.equal(zekktris.isDesktop, true);
+  assert.throws(() => { 'use strict'; window.zekktris = {}; }, TypeError);
+  assert.throws(() => { 'use strict'; zekktris.isDesktop = false; }, TypeError);
+});
+
+test('what the website asks for reaches the program', () => {
+  const { zekktris, sent } = open();
+  zekktris.setCallActive(true);
+  zekktris.setCallActive(false);
+  zekktris.setCallActive('yes');
+  zekktris.openServerPicker();
+  zekktris.setAppIcon({ window: 'data:1', tray: 'data:2', more: 3 });
+  zekktris.setAppIcon('data:3');
+  zekktris.setAppIcon(undefined);
+  assert.deepEqual(sent, [
+    { ask: 'call', on: true },
+    { ask: 'call', on: false },
+    { ask: 'call', on: false },
+    { ask: 'servers' },
+    { ask: 'icons', window: 'data:1', tray: 'data:2' },
+    { ask: 'icons', window: 'data:3' },
+    { ask: 'icons' },
+  ]);
+});
+
+test('the website is told which server it is', async () => {
+  const { zekktris } = open();
+  const server = await zekktris.getServer();
+  assert.deepEqual(server, SERVER);
+  server.url = 'changed';
+  assert.deepEqual(await zekktris.getServer(), SERVER);
+});
+
+for (const [get, on, word] of [
+  ['getOnScreen', 'onOnScreenChange', 'onScreen'],
+  ['getIdleState', 'onIdleStateChange', 'idle'],
+]) {
+  test(`${get} waits for the answer, ${on} hears every change`, async () => {
+    const { zekktris, sent, hear } = open();
+    const changes = [];
+    const leave = zekktris[on]((value) => changes.push(value));
+    const answers = Promise.all([zekktris[get](), zekktris[get]()]);
+    assert.deepEqual(sent, [{ ask: word }, { ask: word }]);
+    hear(word, false);
+    hear(`${word} now`, true);
+    hear(`${word} now`, false);
+    assert.deepEqual(await answers, [true, true]);
+    assert.deepEqual(changes, [false]);
+    leave();
+    hear(word, true);
+    assert.deepEqual(changes, [false]);
+  });
+}
+
+test('the progress of a download comes as it is, to everybody who listens', () => {
+  const { zekktris, hear } = open();
+  const [a, b] = [[], []];
+  zekktris.onDownloadProgress((p) => a.push(p));
+  const leave = zekktris.onDownloadProgress((p) => b.push(p));
+  const progress = { id: 'dl-1', filename: 'a.pdf', received: 1, total: 0, state: 'progressing' };
+  hear('download', progress);
+  leave();
+  hear('download', { ...progress, state: 'completed' });
+  assert.deepEqual(a, [progress, { ...progress, state: 'completed' }]);
+  assert.deepEqual(b, [progress]);
+});
+
+test('a link changes the place in the website and loads nothing', () => {
+  const { window, visited, hear } = open();
+  const heard = [];
+  window.addEventListener('popstate', () => heard.push([...visited]));
+  hear('go', '/channel/123');
+  assert.deepEqual(visited, ['/channel/123']);
+  assert.deepEqual(heard, [['/channel/123']]);
+});
+
+test('what the engine cannot do is gone', () => {
+  const { window } = open();
+  assert.equal('PublicKeyCredential' in window, false);
+  assert.equal('PushManager' in window, true);
+});
+
+test("the engine's own menu is for text only", () => {
+  const menu = (at, more) => {
+    const { window } = open(more);
+    const event = new Event('contextmenu', { cancelable: true });
+    Object.defineProperty(event, 'target', { value: at });
+    window.dispatchEvent(event);
+    return !event.defaultPrevented;
+  };
+  assert.equal(menu(new Element({ is: ['textarea'] })), true);
+  assert.equal(menu(new Element({ isContentEditable: true })), true);
+  assert.equal(menu(new Element(), { selected: 'some words' }), true);
+  assert.equal(menu(new Element()), false);
+  assert.equal(menu(new Element({ inside: ['a[href]'] }), { selected: 'a link' }), false);
+  assert.equal(menu({}, { selected: 'some words' }), false);
+  assert.equal(menu(new Element(), { app: { ...APP, menuForTextOnly: false } }), true);
+});

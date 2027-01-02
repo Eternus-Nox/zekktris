@@ -1,0 +1,283 @@
+//! Carries out what `app.rs` decides: the windows, the pages in them, and the questions to the web.
+
+use crate::engine::{Page, ServerPage, Website};
+use crate::{NAME, system};
+use std::{path::PathBuf, thread, time::Duration, time::Instant};
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget};
+use tao::monitor::MonitorHandle;
+use tao::window::{ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
+use zekktris_desktop::app::{Do, Event, State, Window as Seen};
+use zekktris_desktop::bridge::{Moved, ServerAsk};
+use zekktris_desktop::config::{self, Bounds, Point, SMALLEST, Screen, Size};
+use zekktris_desktop::downloads::Bar;
+use zekktris_desktop::{Ms, server};
+
+/// What a window shows before its page does: the website's own background.
+const BACKGROUND: tao::window::RGBA = (0x0e, 0x14, 0x22, 0xff);
+
+/// What reaches the event loop from the engine and from other threads.
+pub enum Told {
+    App(Event),
+    /// A line from the script that drives a test.
+    #[cfg(feature = "stand-in")]
+    Door(String),
+}
+
+type Target = EventLoopWindowTarget<Told>;
+
+pub struct Program {
+    state: State,
+    folder: PathBuf,
+    tell: EventLoopProxy<Told>,
+    devtools: bool,
+    began: Instant,
+    main: Option<Main>,
+    servers: Option<Servers>,
+    /// The window leaves the full screen first.
+    hides: bool,
+    ends: bool,
+}
+
+/// In both, the page goes before its window.
+pub struct Main {
+    pub page: Website,
+    pub window: Window,
+}
+
+pub struct Servers {
+    pub page: ServerPage,
+    pub window: Window,
+}
+
+impl Program {
+    pub fn new(state: State, folder: PathBuf, tell: EventLoopProxy<Told>, devtools: bool) -> Program {
+        let began = Instant::now();
+        Program { state, folder, tell, devtools, began, main: None, servers: None, hides: false, ends: false }
+    }
+
+    fn now(&self) -> Ms {
+        self.began.elapsed().as_millis() as Ms
+    }
+
+    pub fn begin(&mut self, target: &Target) {
+        self.step(Event::Ready(screens(target.available_monitors())), target);
+    }
+
+    pub fn step(&mut self, event: Event, target: &Target) {
+        for order in self.state.step(event, self.now()) {
+            #[cfg(feature = "stand-in")]
+            crate::stand_in::saw(&order);
+            self.carry_out(order, target);
+        }
+    }
+
+    pub fn close_asked(&mut self, which: WindowId, target: &Target) {
+        if self.servers.as_ref().is_some_and(|it| it.window.id() == which) {
+            self.step(Event::ServerWindow(ServerAsk::Close), target);
+        } else {
+            self.step(Event::Window(Seen::CloseAsked), target);
+        }
+    }
+
+    /// After everything that happened: where is the window, can it be seen, is anything due? `app.rs` leaves out what
+    /// hasn't changed, so nobody has to know which events of which system tell of it.
+    pub fn look(&mut self, target: &Target) {
+        let Some(Main { window, .. }) = &self.main else { return };
+        let fills_the_screen = window.fullscreen().is_some();
+        if self.hides && !fills_the_screen {
+            self.hides = false;
+            window.set_visible(false);
+        }
+        let on_screen = window.is_visible() && !window.is_minimized();
+        let placed = Seen::Placed { bounds: bounds(window), maximized: window.is_maximized() };
+        self.step(Event::Window(Seen::OnScreen(on_screen)), target);
+        if on_screen && !fills_the_screen {
+            self.step(Event::Window(placed), target);
+        }
+        if self.state.wake_at().is_some_and(|at| at <= self.now()) {
+            self.step(Event::Time, target);
+        }
+    }
+
+    pub fn flow(&self) -> ControlFlow {
+        match self.state.wake_at() {
+            _ if self.ends => ControlFlow::Exit,
+            Some(at) => ControlFlow::WaitUntil(self.began + Duration::from_millis(at)),
+            None => ControlFlow::Wait,
+        }
+    }
+
+    fn carry_out(&mut self, order: Do, target: &Target) {
+        match order {
+            Do::MakeWindow { bounds, maximized, zoom } => self.main = Some(self.make(bounds, maximized, zoom, target)),
+            #[cfg(feature = "stand-in")]
+            Do::Open(address) if !crate::stand_in::is_here(&address) => {}
+            Do::Open(address) => self.page(|page| page.open(&address)),
+            Do::Notice(html) => self.page(|page| page.notice(&html)),
+            Do::Tell(word) => self.page(|page| page.run(&word.script())),
+            Do::Reload => self.page(Page::reload),
+            Do::EndPage => self.page(Page::end),
+            Do::LookAtDownloads => self.page(Page::look_at_downloads),
+            Do::Show => self.show(),
+            Do::Hide => self.hide(),
+            Do::Outside(address) => system::open_outside(&address),
+            Do::ServerWindow(moved) => self.show_servers(moved.as_ref(), target),
+            Do::CloseServerWindow => self.servers = None,
+            Do::ServerFailed(why) => {
+                if let Some(servers) = &self.servers {
+                    servers.page.failed(&why);
+                }
+            }
+            Do::Find(typed) => self.ask_the_web(move || Event::Found(server::find(&typed, &system::get))),
+            Do::Check(origin) => self.ask_the_web(move || {
+                Event::Checked(server::ask(&origin, &system::get).is_ok_and(|answered| answered == origin))
+            }),
+            Do::Bar(bar) => self.show_bar(bar),
+            Do::Unread(count) => self.show_unread(count),
+            // Drawn in the theme's colours by the website. The tray and the Dock will show them.
+            Do::Icons(_) => {}
+            Do::Save => {
+                if let Err(error) = self.state.settings.save(&self.folder) {
+                    eprintln!("the settings couldn't be written: {error}");
+                }
+            }
+            Do::StartAgain => {
+                if let Err(error) = system::start_again() {
+                    eprintln!("Zekktris couldn't start again: {error}");
+                }
+                self.ends = true;
+            }
+            Do::Quit => self.ends = true,
+        }
+    }
+
+    fn page(&self, f: impl FnOnce(&Website)) {
+        if let Some(main) = &self.main {
+            f(&main.page);
+        }
+    }
+
+    fn make(&self, bounds: Bounds, maximized: bool, zoom: f64, target: &Target) -> Main {
+        let builder = WindowBuilder::new()
+            .with_title(NAME)
+            .with_inner_size(LogicalSize::new(bounds.size.width, bounds.size.height))
+            .with_min_inner_size(LogicalSize::new(SMALLEST.width, SMALLEST.height))
+            .with_maximized(maximized)
+            .with_background_color(BACKGROUND)
+            .with_visible(false)
+            .with_focused(false);
+        let window = builder.build(target).expect("the system makes a window");
+        // Only now: the builder would take it for the place of what is inside, and the window would climb a little with
+        // every start.
+        put(&window, bounds);
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::unseen(&window);
+        let tell = self.tell.clone();
+        let tell = move |what| drop(tell.send_event(Told::App(Event::Page(what))));
+        let page = Website::new(&window, self.state.settings.server(), self.devtools, tell).expect("the system has a web view");
+        page.zoom(zoom);
+        Main { page, window }
+    }
+
+    fn show(&mut self) {
+        self.hides = false;
+        let Some(Main { page, window }) = &self.main else { return };
+        // A screen may have gone while nobody saw the window.
+        let (is, screens) = (bounds(window), screens(window.available_monitors()));
+        let place = config::place(is, &screens);
+        if place != is && !window.is_visible() {
+            put(window, place);
+        }
+        window.set_visible(true);
+        window.set_minimized(false);
+        system::come_forward(window);
+        page.focus();
+    }
+
+    fn hide(&mut self) {
+        let Some(Main { window, .. }) = &self.main else { return };
+        self.hides = window.fullscreen().is_some();
+        if self.hides { system::leave_the_full_screen(window) } else { window.set_visible(false) }
+    }
+
+    fn show_servers(&mut self, moved: Option<&Moved>, target: &Target) {
+        if self.servers.is_none() {
+            let height = if moved.is_some() { 440.0 } else { 400.0 };
+            let window = WindowBuilder::new()
+                .with_title("Choose a server")
+                .with_inner_size(LogicalSize::new(460.0, height))
+                .with_resizable(false)
+                .with_minimizable(false)
+                .with_background_color(BACKGROUND)
+                .with_visible(false)
+                .with_focused(false)
+                .build(target)
+                .expect("the system makes a window");
+            #[cfg(feature = "stand-in")]
+            crate::stand_in::unseen(&window);
+            let tell = self.tell.clone();
+            let tell = move |ask| drop(tell.send_event(Told::App(Event::ServerWindow(ask))));
+            let page = ServerPage::new(&window, self.state.settings.server(), moved, tell).expect("the system has a web view");
+            self.servers = Some(Servers { page, window });
+        }
+        if let Some(Servers { page, window }) = &self.servers {
+            window.set_visible(true);
+            system::come_forward(window);
+            page.focus();
+        }
+    }
+
+    fn show_bar(&self, bar: Bar) {
+        let Some(Main { window, .. }) = &self.main else { return };
+        let (state, progress) = match bar {
+            Bar::None => (ProgressState::None, None),
+            Bar::Unknown => (ProgressState::Indeterminate, Some(100)),
+            Bar::Part(part) => (ProgressState::Normal, Some((part * 100.0) as u64)),
+        };
+        window.set_progress_bar(ProgressBarState { state: Some(state), progress, desktop_filename: None });
+    }
+
+    fn show_unread(&self, count: u32) {
+        let Some(Main { window, .. }) = &self.main else { return };
+        system::show_unread(window, count);
+    }
+
+    /// The window goes on while the web thinks about it.
+    fn ask_the_web(&self, ask: impl FnOnce() -> Event + Send + 'static) {
+        let tell = self.tell.clone();
+        thread::spawn(move || drop(tell.send_event(Told::App(ask()))));
+    }
+
+    /// What a test looks at and drives.
+    #[cfg(feature = "stand-in")]
+    pub fn parts(&self) -> (Option<&Main>, Option<&Servers>) {
+        (self.main.as_ref(), self.servers.as_ref())
+    }
+}
+
+fn screens(of: impl Iterator<Item = MonitorHandle>) -> Vec<Screen> {
+    let screen = |screen: MonitorHandle| {
+        let scale = screen.scale_factor();
+        let (at, size) = (screen.position().to_logical(scale), screen.size().to_logical(scale));
+        Screen { at: point(at), size: Size { width: size.width, height: size.height } }
+    };
+    of.map(screen).collect()
+}
+
+fn put(window: &Window, Bounds { at, size }: Bounds) {
+    window.set_inner_size(LogicalSize::new(size.width, size.height));
+    match at {
+        Some(at) => window.set_outer_position(LogicalPosition::new(at.x, at.y)),
+        None => system::put_in_the_middle(window),
+    }
+}
+
+fn bounds(window: &Window) -> Bounds {
+    let at = window.outer_position().ok().map(|at| point(at.to_logical(window.scale_factor())));
+    Bounds { at, size: system::inner_size(window) }
+}
+
+fn point(at: LogicalPosition<f64>) -> Point {
+    Point { x: at.x, y: at.y }
+}

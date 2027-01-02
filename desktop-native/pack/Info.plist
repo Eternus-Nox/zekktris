@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Never change this: macOS keeps the sign-in and everything else the website stores under it. -->
+	<key>CFBundleIdentifier</key>
+	<string>com.zekktris.desktop</string>
+	<key>CFBundleName</key>
+	<string>Zekktris</string>
+	<key>CFBundleExecutable</key>
+	<string>zekktris-desktop</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>2.0.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.6</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- Without the next two the website finds no microphone and no camera at all. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Zekktris uses your microphone for voice channels, calls, and voice messages.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Zekktris uses your camera for video calls.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Zekktris connects to a Zekktris server on your local network when you choose one.</string>
+	<!-- A server at home may have no certificate. Everywhere else it must be https. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Zekktris</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zekktris</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
