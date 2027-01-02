@@ -1,5 +1,7 @@
 //! Windows. Everything here belongs to the main thread, except `get` and `Door`.
 
+mod later;
+
 use super::split;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -42,8 +44,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
+pub use later::*;
 use zekktris_desktop::app::Start;
-use zekktris_desktop::config::{Point, Screen, Size};
+use zekktris_desktop::config::{Colour, Point, Screen, Size};
 use zekktris_desktop::once::{self, LONGEST, PATIENCE};
 use zekktris_desktop::server::{NoReply, Reply};
 
@@ -109,7 +112,7 @@ pub fn handle(window: &Window) -> HWND {
 }
 
 /// The icon for the title bar and the one for the taskbar. Without them Windows shows a blank sheet.
-pub fn dress(window: &Window) {
+pub fn dress(window: &Window, _: Colour) {
     let dots = |size: f64| (size * window.scale_factor()) as u32;
     // Number 1 in the exe: build.rs.
     let icon = |size| Icon::from_resource(1, Some(PhysicalSize::new(dots(size), dots(size)))).ok();
@@ -609,8 +612,12 @@ pub mod stand_in {
     }
 
     fn key_event(key: VIRTUAL_KEY, down: bool) -> INPUT {
-        let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
-        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } } }
+        pressed(KEYBDINPUT { wVk: key, ..Default::default() }, down)
+    }
+
+    fn pressed(key: KEYBDINPUT, down: bool) -> INPUT {
+        let flags = key.dwFlags | if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { dwFlags: flags, ..key } } }
     }
 
     fn send(what: &[INPUT]) {
@@ -634,11 +641,14 @@ pub mod stand_in {
         button.is_some_and(|(button, _)| unsafe { PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0)) }.is_ok())
     }
 
-    /// Writes into the dialog's first field: in one for files that is the name.
+    /// Types into the dialog. One for files begins with the name, and all of it is selected.
     pub fn write(window: &Window, text: &str) -> bool {
-        dialog_on(handle(window)).is_some_and(|dialog| write_in(dialog, text))
+        let letters = text.encode_utf16().map(|letter| KEYBDINPUT { wScan: letter, dwFlags: KEYEVENTF_UNICODE, ..Default::default() });
+        send(&letters.flat_map(|letter| [pressed(letter, true), pressed(letter, false)]).collect::<Vec<_>>());
+        dialog_on(handle(window)).is_some()
     }
 
+    /// Into the dialog's first field: in one for files that is the name.
     fn write_in(dialog: HWND, text: &str) -> bool {
         let Some((field, _)) = inside(dialog, "Edit").into_iter().next() else { return false };
         let text = HSTRING::from(text);

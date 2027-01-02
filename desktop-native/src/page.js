@@ -38,11 +38,39 @@
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
 
+  // Notifications come from the program, and not from the engine. This is as much of them as the website uses.
+  const notes = new Map();
+  let count = 0;
+  window.Notification = class Notification {
+    static permission = 'granted';
+    static requestPermission = () => Promise.resolve('granted');
+    #key;
+    onclick = null;
+
+    constructor(title, { body = '', tag = '', requireInteraction = false } = {}) {
+      // One with the same tag takes the place of the one before, also of one from before the page was loaded again.
+      this.#key = tag ? `tag ${tag}` : `${Date.now()} ${++count}`;
+      notes.set(this.#key, this);
+      tell('notify', { key: this.#key, title: String(title), body: String(body), stays: requireInteraction === true });
+    }
+
+    close() {
+      if (notes.get(this.#key) !== this) return;
+      notes.delete(this.#key);
+      tell('takeBack', { key: this.#key });
+    }
+  };
+  on('clicked')((key) => notes.get(key)?.onclick?.(new Event('click')));
+
   Object.defineProperty(window, 'zekktris', {
     value: Object.freeze({
       isDesktop: true,
+      // The website calls this whenever its theme changes, so the bar of the window gets its colour along with it.
       setAppIcon: (icons) =>
-        tell('icons', typeof icons === 'string' ? { window: icons } : { window: icons?.window, tray: icons?.tray }),
+        tell('look', {
+          ...(typeof icons === 'string' ? { window: icons } : { window: icons?.window, tray: icons?.tray }),
+          bar: document.querySelector('meta[name="theme-color"]')?.content,
+        }),
       setCallActive: (active) => tell('call', { on: active === true }),
       getOnScreen: ask('onScreen'),
       onOnScreenChange: on('onScreen'),

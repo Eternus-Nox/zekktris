@@ -8,6 +8,8 @@
 //   ZK_CHROME_MODULE=/path/of/a/module   its chrome(arguments) starts a browser: { tab(address, { context }), context(), close() }
 //   ZK_CODE='a command'                  prints the code, if the second one has a second factor
 //   ZK_TRACKS='a command'                prints each track of the calls on the server and how it is encrypted
+//   ZK_HIDDEN=150                        for how many seconds the window is closed during the call, otherwise 60
+//   ZK_ONE_BY_ONE=1                      if the website offers the other one's picture only while one shows none oneself
 //
 //   node --test tests/call.mjs
 import assert from 'node:assert/strict';
@@ -19,7 +21,7 @@ import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
 import { screen, settings, start, until, wait } from './app.mjs';
 
-const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS } = process.env;
+const { ZK_SERVER: SERVER, ZK_APP: IN_APP, ZK_CHROME: IN_CHROME, ZK_CODE, ZK_TRACKS, ZK_HIDDEN = '60', ZK_ONE_BY_ONE: ONE_BY_ONE } = process.env;
 const password = readFileSync(process.env.ZK_PASSWORD, 'utf8').trim();
 const { chrome } = await import(process.env.ZK_CHROME_MODULE);
 
@@ -206,36 +208,58 @@ test('the call is taken, and both hear each other', { timeout: 90_000 }, async (
   for (const page of [other, app]) assert.ok(await until('a sound', async () => (await loudness(page)) > 0.01, 25_000));
 });
 
-test('both see each other', { timeout: 90_000 }, async (t) => {
-  for (const page of [app, other]) await click(page, 'the camera', '/^turn on camera/i');
-  for (const page of [app, other]) await click(page, 'the other one\'s camera', '/^view .*webcam/i');
-  for (const page of [app, other]) t.diagnostic(JSON.stringify(await seen(page, 1)));
+test('both see each other', { timeout: 120_000 }, async (t) => {
+  for (const [from, to] of [[app, other], [other, app]]) {
+    await click(from, 'the camera', '/^turn on camera/i');
+    await click(to, 'the other one\'s camera', '/^view .*webcam/i');
+    t.diagnostic(JSON.stringify(await seen(to, 1)));
+    if (ONE_BY_ONE) await click(from, 'the end of it', '/^turn off camera/i');
+  }
 });
 
 test('both share their screen', { timeout: 120_000 }, async (t) => {
   for (const [from, to] of [[app, other], [other, app]]) {
     await click(from, 'sharing', '/^share screen/i');
     await click(to, 'the shared screen', '/^view .*stream/i');
-    t.diagnostic(JSON.stringify(await seen(to, 2)));
+    t.diagnostic(JSON.stringify(await seen(to, ONE_BY_ONE ? 1 : 2)));
+    if (ONE_BY_ONE) await click(from, 'the end of it', '/^stop sharing/i');
   }
 });
 
-test('a link and a closed window leave the call alone', { timeout: 90_000 }, async () => {
+/** Camera and screen of the app, for a website where both other buttons go with the first click. */
+async function showBoth() {
+  await click(app, 'the camera', '/^turn on camera/i');
+  await click(app, 'sharing', '/^share screen/i');
+  await until('both buttons', () => js(other, `(() => {
+    const both = [...document.querySelectorAll('button')].filter((button) => /^view .*(webcam|stream)/i.test(button.title));
+    if (both.length === 2) for (const button of both) button.click();
+    return both.length === 2;
+  })()`));
+}
+
+test('a link and a closed window leave the call alone', { timeout: 90_000 + ZK_HIDDEN * 1000 }, async (t) => {
+  if (ONE_BY_ONE) await showBoth();
   await js(app, `void (window.sameAsBefore = true)`);
   app.link(`zekktris://channels/@me/${chat.id}`);
   await wait(1_000);
   app.do('close');
   await until('the window to go', async () => !(await app.look()).visible);
-  await wait(20_000);
+  // Nobody talks to the app in the meantime: that alone would keep it going. What it sends arrives in Chrome.
+  for (const end = Date.now() + ZK_HIDDEN * 1000; Date.now() < end; await wait(10_000)) {
+    const [sound, [camera, screen]] = [await loudness(other), await seen(other, 2)];
+    assert.ok(sound > 0.01);
+    t.diagnostic(`sound ${sound.toFixed(2)}, pictures in 1.5 s: ${camera.pictures} and ${screen.pictures}`);
+  }
   assert.ok(await js(app, `window.sameAsBefore`), 'the page is still the same one');
-  for (const page of [other, app]) assert.ok((await loudness(page)) > 0.01);
-  for (const page of [other, app]) await seen(page, 2);
+  assert.ok((await loudness(app)) > 0.01);
+  if (!ONE_BY_ONE) t.diagnostic(JSON.stringify(await seen(app, 2)));
   app.do('reopen');
   await until('the window to come back', async () => (await app.look()).visible);
 });
 
 test('the server passes on nothing it could read', { skip: !ZK_TRACKS }, () => {
   const tracks = execSync(ZK_TRACKS).toString().trim().split('\n');
-  assert.ok(tracks.length >= 6, tracks.join('\n'));
+  // A microphone, a camera and a screen of each, or only the microphone of one.
+  assert.ok(tracks.length >= (ONE_BY_ONE ? 4 : 6), tracks.join('\n'));
   for (const track of tracks) assert.match(track, /GCM/, track);
 });

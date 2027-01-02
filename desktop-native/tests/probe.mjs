@@ -1,49 +1,68 @@
-// Only to find out what the browser on Windows does with a file that breaks off. It goes again when that is known.
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+// Only to find out what the browser on Windows does. It goes again when that is known.
 import { forget, settings, start, wait } from './app.mjs';
-import { at, scratch, server } from './made-up.mjs';
+import { html, server } from './made-up.mjs';
 
 const home = await server();
-const place = join(scratch, 'broken.bin');
+const elsewhere = await server();
+const other = (path) => `http://localhost:${elsewhere.port}${path}`;
+let began = Date.now();
+const time = () => `${((Date.now() - began) / 1000).toFixed(2)}`.padStart(6);
+elsewhere.pages['*'] = (request, answer) => {
+  console.log(`${time()} the other server was asked for ${request.url} ${request.headers['sec-fetch-dest']} ${request.headers['sec-purpose'] ?? ''}`);
+  html(answer, 'x');
+};
 
-/** The first 1.5 MB come, and then the line is cut. `after`: what the server does when it is asked again. */
-async function breaks(name, length, after, seconds) {
-  const began = Date.now(), time = () => `${((Date.now() - began) / 1000).toFixed(1)}`.padStart(5);
+async function opened() {
   await forget();
   settings({ serverUrl: home.origin });
-  let times = 0;
-  home.pages = {
-    '/file': async (request, answer) => {
-      console.log(`${time()} asked ${++times} ${JSON.stringify({ range: request.headers.range, 'if-range': request.headers['if-range'] })}`);
-      if (times > 1 && after === 'refuses') return request.socket.destroy();
-      if (times > 1 && after === 'not found') return answer.writeHead(404).end('no');
-      answer.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="report.bin"', ...(length && { 'content-length': 3_000_000 }) });
-      for (let n = 0; n < 5; n++) {
-        await wait(120);
-        answer.write(Buffer.alloc(300_000, n));
-      }
-      await wait(120);
-      answer.destroy();
-    },
-  };
-  console.log(`\n── ${name}`);
   const app = start();
   for (let n = 0; n < 50 && !app.saw('Show'); n++) await wait(100);
   await wait(1_000);
-  await app.place(place);
-  await app.js(`void Object.assign(document.createElement('a'), { href: '/file' }).click()`);
-  let seen = app.orders.length;
-  for (const end = Date.now() + seconds * 1000; Date.now() < end; await wait(50)) {
-    for (; seen < app.orders.length; seen++) if (!/^(Tell|Bar|LookAt)/.test(app.orders[seen])) console.log(`${time()} ${app.orders[seen].slice(0, 200)}`);
-    await app.place(place);
-  }
-  console.log(readdirSync(scratch).join(' '), '|', app.complaints);
-  await app.end();
+  return app;
 }
 
-await breaks('the same again and again', true, 'again', 40);
-await breaks('without a length', false, 'again', 15);
-await breaks('refuses', true, 'refuses', 40);
-await breaks('not found', true, 'not found', 20);
+/** What the app says while something happens. */
+async function during(app, name, ms, what) {
+  let seen = app.orders.length;
+  console.log(`\n── ${name}`);
+  began = Date.now();
+  await what();
+  for (const end = Date.now() + ms; Date.now() < end; await wait(20)) {
+    for (; seen < app.orders.length; seen++) if (!/^(Tell|Bar|LookAt|Tray|Title)/.test(app.orders[seen])) console.log(`${time()} ${app.orders[seen].slice(0, 200)}`);
+  }
+}
+
+const app = await opened();
+const put = (attributes) => app.js(`void (document.body.innerHTML = ${JSON.stringify(`<a style="position:fixed;inset:0" ${attributes}>x</a>`)})`);
+const click = () => app.js(`document.querySelector('a').click()`);
+await during(app, 'a script goes to another port', 800, () => app.js(`void (location.href = '${elsewhere.origin}/script')`));
+await during(app, 'a script goes to another site', 800, () => app.js(`void (location.href = '${other('/script-site')}')`));
+for (const [name, attributes] of [
+  ['a link to another port', `href="${elsewhere.origin}/link"`],
+  ['a link to another site', `href="${other('/link-site')}"`],
+  ['a link to a file of another port', `href="${elsewhere.origin}/file" download`],
+  ['a link to another site in a new window', `href="${other('/blank')}" target="_blank"`],
+  ['an address of the app', 'href="about:servers"'],
+  ['another address of the app', 'href="zekktris-app:servers"'],
+]) {
+  await put(attributes);
+  await during(app, name, 800, click);
+}
+await put(`href="${other('/real')}"`);
+await during(app, 'a real click on a link to another site', 1_200, () => app.click());
+home.pages['/moves'] = (_, answer) => answer.writeHead(302, { location: other('/moved') }).end();
+await during(app, 'the server sends the page to another site', 1_200, () => app.js(`void (location.href = '/moves')`));
+await app.end();
+
+for (const tools of [false, true]) {
+  const app = await opened();
+  if (tools) console.log('the developer tools said', await app.js('the developer tools'));
+  await during(app, tools ? 'a page hangs, after a word of the developer tools' : 'a page hangs', 35_000, async () => {
+    app.js('setTimeout(() => { for (const end = Date.now() + 30_000; Date.now() < end; ); }, 200) && 0');
+    await wait(500);
+    await app.click();
+  });
+  app.program.kill();
+  await wait(1_000);
+}
 process.exit();

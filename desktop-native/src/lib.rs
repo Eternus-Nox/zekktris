@@ -9,6 +9,7 @@ pub mod bridge;
 pub mod config;
 pub mod downloads;
 pub mod idle;
+pub mod menu;
 pub mod notice;
 pub mod once;
 pub mod server;

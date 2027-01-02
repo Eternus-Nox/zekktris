@@ -1,7 +1,7 @@
-//! The app's own page, for when the website can't be shown. It holds no script and can ask for nothing: its button is an
-//! ordinary link to the server.
+//! The app's own page, for when the website can't be shown. It holds no script and can ask for nothing: what somebody can
+//! click are two ordinary links.
 
-use crate::server;
+use crate::{server, trust};
 
 /// Why there is no website.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,13 +57,14 @@ fn words(why: Why, host: &str) -> (String, String) {
     }
 }
 
-/// The whole page. `address` is where its button leads.
+/// The whole page. `address` is where "Try now" leads.
 pub fn page(why: Why, address: &str, server: &str) -> String {
     let (title, text) = words(why, &server::host(server));
     include_str!("../pages/offline.html")
         .replace("{title}", &escaped(&title))
         .replace("{text}", &escaped(&text))
         .replace("{address}", &escaped(address))
+        .replace("{servers}", trust::SERVERS)
         .replace("{again}", if why.goes_away() { "Zekktris also tries again by itself." } else { "" })
 }
 
@@ -93,7 +94,7 @@ mod tests {
         assert!(page.contains(r#"<a href="https://chat.example.com/channels/1">"#));
         for why in [Why::Offline, Why::NotHttps, Why::Certificate, Why::Busy(502), Why::Stopped, Why::Refused, Why::Other(-1)] {
             let page = super::page(why, SERVER, SERVER);
-            for left in ["{title}", "{text}", "{address}", "{again}"] {
+            for left in ["{title}", "{text}", "{address}", "{servers}", "{again}"] {
                 assert!(!page.contains(left), "{why:?} {left}");
             }
             assert_eq!(page.contains("by itself"), why != Why::Refused);
@@ -109,9 +110,10 @@ mod tests {
     }
 
     #[test]
-    fn it_can_do_nothing_but_lead_back() {
+    fn it_can_do_nothing_but_lead_back_or_to_another_server() {
         let page = page(Why::Offline, SERVER, SERVER);
         assert!(page.contains("default-src 'none'") && !page.contains("script-src"));
-        assert_eq!(page.matches("href=").count(), 1);
+        assert!(page.contains(&format!(r#"<a href="{}""#, trust::SERVERS)));
+        assert_eq!(page.matches("href=").count(), 2);
     }
 }

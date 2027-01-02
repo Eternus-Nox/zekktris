@@ -1,17 +1,24 @@
 //! macOS. Everything here belongs to the main thread, except `get`.
 
+mod computer;
+mod menus;
+mod notes;
+mod pictures;
+
 use super::split;
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send};
+use objc2::runtime::AnyObject;
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSTextField,
-    NSWindow, NSWorkspace,
+    NSAlert, NSAlertFirstButtonReturn, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
+    NSColor, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSRequestUserAttentionType, NSSavePanel, NSTextField,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint, NSProcessInfo, NSRect,
-    NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSURL, NSURLErrorDomain, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration,
+    NSActivityOptions, NSAppleEventManager, NSArray, NSBundle, NSData, NSError, NSFileManager, NSHTTPURLResponse, NSPoint,
+    NSProcessInfo, NSRect, NSSearchPathDirectory, NSSearchPathDomainMask, NSSize, NSString, NSURL, NSURLErrorDomain,
+    NSURLResponse, NSURLSession, NSURLSessionConfiguration,
 };
 use std::{cell::Cell, env, fs, io, mem, path::Path, path::PathBuf, process::Command, sync::mpsc};
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -20,7 +27,11 @@ use tao::monitor::MonitorHandle;
 use tao::platform::macos::{EventLoopExtMacOS, WindowExtMacOS};
 use tao::window::Window;
 use zekktris_desktop::app::Start;
-use zekktris_desktop::config::{Point, Screen, Size};
+use zekktris_desktop::config::{Colour, Point, Screen, Size};
+pub use computer::{read as read_computer, stay_awake, watch as watch_computer};
+pub use menus::{Tray, menu_bar};
+pub use notes::Notes;
+pub use pictures::show_icons;
 pub use zekktris_desktop::once::Socket as Door;
 use zekktris_desktop::server::{NoReply, Reply};
 
@@ -78,10 +89,11 @@ pub fn no_web_view<T>(error: wry::Error) -> T {
 
 // ── The window ──
 
-/// Before the event loop runs. A start at login doesn't take the keyboard away from anybody.
-pub fn prepare<T>(events: &mut EventLoop<T>, start: &Start) {
+/// Before the event loop runs. The program doesn't take the keyboard away from anybody before its window is shown: it
+/// may have been started at login.
+pub fn prepare<T>(events: &mut EventLoop<T>, _: &Start) {
     stay_quick();
-    events.set_activate_ignoring_other_apps(!start.hidden);
+    events.set_activate_ignoring_other_apps(false);
     #[cfg(feature = "stand-in")]
     stand_in::stay_aside(events);
 }
@@ -96,14 +108,39 @@ fn stay_quick() {
     mem::forget(activity);
 }
 
-/// The icon stands in the Dock, and not on a window.
-pub fn dress(_: &Window) {}
-
-/// Brings a window that is shown to the front, and the keyboard to it.
-pub fn come_forward(window: &Window) {
-    if !cfg!(feature = "stand-in") {
-        window.set_focus();
+/// The bar at the top with the title and the round buttons is macOS's own. It takes its colour from the window, and the
+/// writing on it is light, whatever somebody has chosen for the rest of their Mac: every theme of the website is dark.
+pub fn dress(window: &Window, bar: Colour) {
+    let window = ns(window);
+    window.setTitlebarAppearsTransparent(true);
+    // Otherwise macOS decides by itself whether a window may fill the screen.
+    if window.styleMask().contains(NSWindowStyleMask::Resizable) {
+        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
     }
+    // SAFETY: a name of AppKit's own.
+    window.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    colour(&window, bar);
+}
+
+pub fn colour_the_bar(window: &Window, bar: Colour) {
+    colour(&ns(window), bar);
+}
+
+fn colour(window: &NSWindow, Colour(red, green, blue): Colour) {
+    let [red, green, blue] = [red, green, blue].map(|part| f64::from(part) / 255.0);
+    window.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0)));
+}
+
+/// Brings a window that is shown to the front, and the keyboard to it. tao does nothing for one that is just coming up
+/// from the Dock.
+pub fn come_forward(window: &Window) {
+    if cfg!(feature = "stand-in") {
+        return;
+    }
+    let window = ns(window);
+    window.makeKeyAndOrderFront(None);
+    #[expect(deprecated, reason = "the newer one only asks, and then the window stays behind others")]
+    NSApplication::sharedApplication(window.mtm()).activateIgnoringOtherApps(true);
 }
 
 /// Whether a window fills the screen and has to leave that before it hides: otherwise an empty black screen stays
@@ -148,9 +185,72 @@ pub fn show_unread(window: &Window, count: u32) {
     window.set_badge_label((count > 0).then(|| count.to_string()));
 }
 
+/// The icon in the Dock jumps once, unless the program is in front. There is nothing to take back.
+pub fn ask_for_a_look(window: &Window, asks: bool) {
+    if asks {
+        NSApplication::sharedApplication(ns(window).mtm()).requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
+    }
+}
+
 fn ns(window: &Window) -> Retained<NSWindow> {
     // SAFETY: tao gives the address of its own NSWindow, which lives at least as long as `window`.
     unsafe { Retained::retain(window.ns_window().cast::<NSWindow>()) }.expect("a window has an NSWindow")
+}
+
+// ── Start at login ──
+
+// SMAppService, which has no Rust names yet.
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
+
+/// Whether macOS starts the program when somebody signs in. `None` in a test.
+pub fn starts_at_login() -> Option<bool> {
+    (!cfg!(feature = "stand-in")).then(|| login_status() == LOGIN_ON)
+}
+
+const LOGIN_ON: isize = 1;
+/// Somebody has switched it off in the system's settings, and only there it can be switched on again.
+const LOGIN_FORBIDDEN: isize = 2;
+
+/// Has macOS start the program at login, or no more. Gives what is true afterwards.
+pub fn start_at_login(on: bool) -> bool {
+    if cfg!(feature = "stand-in") {
+        return on;
+    }
+    // SAFETY: both take a place for an error, or null, and give a yes or no. The program itself is always there.
+    let _: bool = unsafe {
+        let this: Retained<AnyObject> = msg_send![class!(SMAppService), mainAppService];
+        let nowhere = std::ptr::null_mut::<*mut NSError>();
+        if on { msg_send![&*this, registerAndReturnError: nowhere] } else { msg_send![&*this, unregisterAndReturnError: nowhere] }
+    };
+    let status = login_status();
+    if on && status == LOGIN_FORBIDDEN {
+        // SAFETY: takes nothing and gives nothing.
+        let _: () = unsafe { msg_send![class!(SMAppService), openSystemSettingsLoginItems] };
+    }
+    status == LOGIN_ON
+}
+
+fn login_status() -> isize {
+    // SAFETY: an object that is always there, and a number of it.
+    unsafe {
+        let this: Retained<AnyObject> = msg_send![class!(SMAppService), mainAppService];
+        msg_send![&*this, status]
+    }
+}
+
+/// Whether macOS has started the program at login, and not somebody by hand. It says so only while the program starts.
+pub fn started_at_login() -> bool {
+    let code = |name: &[u8; 4]| u32::from_be_bytes(*name);
+    let Some(event) = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent() else { return false };
+    // SAFETY: an event has a number, and may have something under a name. Names and numbers are four letters each.
+    unsafe {
+        let what: u32 = msg_send![&*event, eventID];
+        let about: Option<Retained<AnyObject>> = msg_send![&*event, paramDescriptorForKeyword: code(b"prdt")];
+        let Some(about) = about else { return false };
+        let about: u32 = msg_send![&*about, enumCodeValue];
+        (what, about) == (code(b"oapp"), code(b"lgit"))
+    }
 }
 
 // ── Questions and files ──
@@ -327,9 +427,10 @@ fn no_reply(error: &NSError) -> NoReply {
 pub mod stand_in {
     use super::*;
     use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-    use objc2::{ffi, sel};
-    use objc2_app_kit::{NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSView};
+    use objc2::{AnyThread, Message, ffi, sel};
+    use objc2_app_kit::{NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView};
     use objc2_foundation::{NSNotificationCenter, NSOperationQueue};
+    use std::cell::RefCell;
     use tao::platform::macos::ActivationPolicy;
 
     /// No icon in the Dock, and no keyboard.
@@ -359,6 +460,48 @@ pub mod stand_in {
                 ffi::class_replaceMethod(class.cast_mut(), which, yes, c"B@:".as_ptr());
             }
         }
+        believe_it_has_the_keyboard(&ns(window));
+    }
+
+    thread_local! {
+        static WITH_KEYBOARD: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    }
+
+    /// The same for the whole program: an entry of the menus asks it whose turn it is. The last window that was made.
+    fn believe_it_has_the_keyboard(window: &NSWindow) {
+        extern "C" fn window_in_front(_: &AnyObject, _: Sel) -> *const NSWindow {
+            WITH_KEYBOARD.with_borrow(|window| window.as_ref().map_or(std::ptr::null(), Retained::as_ptr))
+        }
+        WITH_KEYBOARD.set(Some(window.retain()));
+        let app = NSApplication::sharedApplication(window.mtm());
+        // SAFETY: these methods take nothing and give a window or none, like `window_in_front`. The class is tao's own.
+        unsafe {
+            let class: *const AnyClass = msg_send![&*app, class];
+            for which in [sel!(keyWindow), sel!(mainWindow)] {
+                let it = mem::transmute::<extern "C" fn(&AnyObject, Sel) -> *const NSWindow, objc2::runtime::Imp>(window_in_front);
+                ffi::class_replaceMethod(class.cast_mut(), which, it, c"@@:".as_ptr());
+            }
+        }
+    }
+
+    /// The bar with the title and the round buttons, as the window itself draws it. Nothing else of the screen.
+    pub fn bar(window: &Window) -> Option<Vec<u8>> {
+        let window = ns(window);
+        // SAFETY: a window's content always lies in the view that draws its frame.
+        let frame = unsafe { window.contentView()?.superview()? };
+        let high = window.frame().size.height - window.contentRectForFrameRect(window.frame()).size.height;
+        let all = frame.bounds();
+        let bar = NSRect::new(NSPoint::new(0.0, all.size.height - high), NSSize::new(all.size.width, high));
+        let dots = frame.bitmapImageRepForCachingDisplayInRect(bar)?;
+        frame.cacheDisplayInRect_toBitmapImageRep(bar, &dots);
+        let image = NSImage::initWithSize(NSImage::alloc(), bar.size);
+        image.addRepresentation(&dots);
+        super::pictures::png(&image, 1.0)
+    }
+
+    /// The icon in the Dock. It isn't there in a test, but macOS would show this one.
+    pub fn dock_icon(window: &Window) -> Option<Vec<u8>> {
+        super::pictures::png(&*NSApplication::sharedApplication(ns(window).mtm()).applicationIconImage()?, 1.0)
     }
 
     /// Has WebKit ask again.
@@ -373,16 +516,20 @@ pub mod stand_in {
         }
     }
 
-    /// A link, the way macOS hands it over: to the delegate, and not in the middle of something else.
+    /// What comes from macOS never comes in the middle of something else.
+    pub fn later(f: impl Fn() + 'static) {
+        // SAFETY: made and run on the main thread, so nothing in it changes threads.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&RcBlock::new(f)) };
+    }
+
+    /// A link, the way macOS hands it over: to the delegate.
     pub fn link(link: &str) {
         let urls = urls(&[PathBuf::from(link)]);
-        let hand_over = RcBlock::new(move || {
+        later(move || {
             let app = NSApplication::sharedApplication(MainThreadMarker::new().expect("the main queue"));
             // SAFETY: the delegate is tao's and has this method, with these two things.
             let _: () = unsafe { msg_send![&*app.delegate().expect("tao's"), application: &*app, openURLs: &*urls] };
         });
-        // SAFETY: made and run on the main thread, so nothing in it changes threads.
-        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&hand_over) };
     }
 
     /// A real click into the page, `x` and `y` from its upper left corner.
@@ -409,24 +556,40 @@ pub mod stand_in {
         }
     }
 
-    /// Somebody types one letter.
-    pub fn key(window: &Window, letter: &str) {
+    /// Where the keys are on an American keyboard. macOS goes by that, and not by the letter.
+    fn place_of_key(letter: &str) -> u16 {
+        let keys = [("a", 0), ("z", 6), ("r", 15), ("=", 24), ("-", 27), ("0", 29), ("\u{1b}", 53), ("+", 69)];
+        keys.iter().find(|(key, _)| *key == letter.to_lowercase()).map_or(u16::MAX, |(_, place)| *place)
+    }
+
+    /// Somebody presses a key, alone or as in "Cmd+Shift+Z". It goes the way of every key: first the page gets it, then
+    /// the menus.
+    pub fn key(window: &Window, keys: &str) {
         let window = ns(window);
-        let letter = NSString::from_str(letter);
+        let app = NSApplication::sharedApplication(window.mtm());
+        let mut held = NSEventModifierFlags::empty();
+        let mut key = keys;
+        for (name, flag) in [("Cmd+", NSEventModifierFlags::Command), ("Shift+", NSEventModifierFlags::Shift)] {
+            if let Some(rest) = key.strip_prefix(name) {
+                held |= flag;
+                key = rest;
+            }
+        }
+        let letter = NSString::from_str(key);
         for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
             let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                 kind,
                 NSPoint::new(0.0, 0.0),
-                NSEventModifierFlags::empty(),
+                held,
                 NSProcessInfo::processInfo().systemUptime(),
                 window.windowNumber(),
                 None,
                 &letter,
                 &letter,
                 false,
-                0,
+                place_of_key(key),
             );
-            window.sendEvent(&event.expect("a key"));
+            app.postEvent_atStart(&event.expect("a key"), false);
         }
     }
 

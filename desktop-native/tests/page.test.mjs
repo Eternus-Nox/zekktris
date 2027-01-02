@@ -19,14 +19,15 @@ class Element {
 }
 
 /** A page with the start script in it, and everything it sends to the program. */
-function open({ origin = SERVER.url, frame = false, selected = '', app = APP } = {}) {
+function open({ origin = SERVER.url, frame = false, selected = '', app = APP, colour } = {}) {
   const window = Object.assign(new EventTarget(), { PublicKeyCredential: class {}, PushManager: class {} });
   window.top = frame ? {} : window;
   const visited = [];
   const history = { pushState: (_state, _title, to) => visited.push(to) };
   const sent = [];
-  const names = ['window', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent'];
-  const script = Function(...names, `return (${SCRIPT})`)(window, { origin }, history, () => selected, Element, PopStateEvent);
+  const document = { querySelector: (what) => (colour && what === 'meta[name="theme-color"]' ? { content: colour } : null) };
+  const names = ['window', 'document', 'location', 'history', 'getSelection', 'Element', 'PopStateEvent'];
+  const script = Function(...names, `return (${SCRIPT})`)(window, document, { origin }, history, () => selected, Element, PopStateEvent);
   script(app, (text) => sent.push(JSON.parse(text)));
   // As bridge.rs writes it.
   const hear = (word, value) =>
@@ -37,7 +38,7 @@ function open({ origin = SERVER.url, frame = false, selected = '', app = APP } =
 test('a frame and a page of another address get nothing', () => {
   for (const where of [{ frame: true }, { origin: 'https://evil.test' }, { origin: 'null' }, { origin: 'http://chat.example.com' }]) {
     const page = open(where);
-    assert.equal('zekktris' in page.window, false);
+    assert.equal('zekktris' in page.window || 'Notification' in page.window, false);
     page.hear('go', '/channel/1');
     assert.deepEqual([page.sent, page.visited], [[], []]);
   }
@@ -68,10 +69,58 @@ test('what the website asks for reaches the program', () => {
     { ask: 'call', on: false },
     { ask: 'call', on: false },
     { ask: 'servers' },
-    { ask: 'icons', window: 'data:1', tray: 'data:2' },
-    { ask: 'icons', window: 'data:3' },
-    { ask: 'icons' },
+    { ask: 'look', window: 'data:1', tray: 'data:2' },
+    { ask: 'look', window: 'data:3' },
+    { ask: 'look' },
   ]);
+});
+
+test('the bar gets its colour together with the icons', () => {
+  const { zekktris, sent } = open({ colour: '#0a0f1c' });
+  zekktris.setAppIcon({ window: 'data:1', tray: 'data:2' });
+  assert.deepEqual(sent, [{ ask: 'look', window: 'data:1', tray: 'data:2', bar: '#0a0f1c' }]);
+});
+
+test('a notification goes through the program, and a click on it comes back', async () => {
+  const { window, sent, hear } = open();
+  const { Notification } = window;
+  // The website asks for this before every one.
+  assert.equal(Notification.permission, 'granted');
+  assert.equal(await Notification.requestPermission(), 'granted');
+
+  const clicks = [];
+  const note = new Notification('Sam', { body: 'hello', tag: '7', icon: 'data:1', silent: true });
+  note.onclick = () => clicks.push('first');
+  const call = new Notification('Incoming call', { requireInteraction: true });
+  call.onclick = () => clicks.push('call');
+  assert.deepEqual(sent[0], { ask: 'notify', key: 'tag 7', title: 'Sam', body: 'hello', stays: false });
+  assert.deepEqual({ ...sent[1], key: '' }, { ask: 'notify', key: '', title: 'Incoming call', body: '', stays: true });
+
+  hear('clicked', 'tag 7');
+  hear('clicked', sent[1].key);
+  hear('clicked', 'one from before the page was loaded');
+  assert.deepEqual(clicks, ['first', 'call']);
+});
+
+test('a notification with the same tag takes the place of the one before', () => {
+  const { window, sent, hear } = open();
+  const clicks = [];
+  const [first, second] = ['first', 'second'].map((name) => {
+    const note = new window.Notification(name, { tag: '7' });
+    note.onclick = () => clicks.push(name);
+    return note;
+  });
+  hear('clicked', 'tag 7');
+  assert.deepEqual(clicks, ['second']);
+  sent.length = 0;
+  // The first one is gone already, and closing it must not take the second one away.
+  first.close();
+  assert.deepEqual(sent, []);
+  second.close();
+  second.close();
+  assert.deepEqual(sent, [{ ask: 'takeBack', key: 'tag 7' }]);
+  hear('clicked', 'tag 7');
+  assert.deepEqual(clicks, ['second']);
 });
 
 test('the website is told which server it is', async () => {

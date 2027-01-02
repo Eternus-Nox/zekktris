@@ -1,13 +1,18 @@
 //! Between the program and its pages: what the website may ask for, what it is told, and the scripts that carry both.
 //! A page can't give the program a path, a command or an address to open: there is no message for it.
 
+use crate::config::Colour;
 use crate::{downloads, server, trust};
 use serde_json::{Value, json};
+use std::fmt;
 
 /// What the website asks for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    Icons(Icons),
+    Look(Look),
+    Notify(Note),
+    /// The notification with this key has done its work.
+    TakeBack(String),
     /// A call begins or ends.
     Call(bool),
     /// The window in which somebody chooses a server.
@@ -18,11 +23,38 @@ pub enum Ask {
     Idle,
 }
 
-/// The app's icon in the colours of the theme: PNGs as `data:` addresses.
+/// How the app looks in the colours of the website's theme.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    pub icons: Icons,
+    /// Of the bar at the top of the window.
+    pub bar: Option<Colour>,
+}
+
+/// The same icon twice: 256 dots wide, and 32.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Icons {
-    pub window: Option<String>,
-    pub tray: Option<String>,
+    pub window: Option<Png>,
+    pub tray: Option<Png>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Png(pub Vec<u8>);
+
+impl fmt::Debug for Png {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Png of {} bytes", self.0.len())
+    }
+}
+
+/// A notification. One with the same key takes its place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+    /// Until somebody does something about it, as for a call. macOS leaves that to each person.
+    pub stays: bool,
 }
 
 /// Who sent a message, by the word of the engine. A page can't fake that.
@@ -41,7 +73,17 @@ pub fn asked(text: &str, from: &Sender, server: &str) -> Option<Ask> {
     }
     let message = read(text)?;
     Some(match message["ask"].as_str()? {
-        "icons" => Ask::Icons(Icons { window: png(&message["window"]), tray: png(&message["tray"]) }),
+        "look" => Ask::Look(Look {
+            icons: Icons { window: png(&message["window"]), tray: png(&message["tray"]) },
+            bar: message["bar"].as_str().and_then(Colour::read),
+        }),
+        "notify" => Ask::Notify(Note {
+            key: key(&message["key"])?,
+            title: cut(message["title"].as_str()?, 200),
+            body: cut(message["body"].as_str()?, 1_000),
+            stays: message["stays"] == true,
+        }),
+        "takeBack" => Ask::TakeBack(key(&message["key"])?),
         "call" => Ask::Call(message["on"].as_bool()?),
         "servers" => Ask::Servers,
         "onScreen" => Ask::OnScreen,
@@ -54,8 +96,47 @@ fn read(text: &str) -> Option<Value> {
     if text.len() > LONGEST { None } else { serde_json::from_str(text).ok() }
 }
 
-fn png(value: &Value) -> Option<String> {
-    value.as_str().filter(|address| address.starts_with("data:image/png;base64,")).map(str::to_owned)
+fn key(value: &Value) -> Option<String> {
+    value.as_str().filter(|key| (1..=200).contains(&key.len())).map(str::to_owned)
+}
+
+/// The system shows no more of a text, and a server could send a whole book.
+fn cut(text: &str, letters: usize) -> String {
+    text.chars().take(letters).collect()
+}
+
+/// More dots than this in a row no icon needs. A small file can unfold to gigabytes.
+const WIDEST: u32 = 1_024;
+
+/// A PNG in a `data:` address. The system that draws it looks at the rest.
+fn png(value: &Value) -> Option<Png> {
+    let bytes = base64(value.as_str()?.strip_prefix("data:image/png;base64,")?)?;
+    let number = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let fits = |side: u32| (1..=WIDEST).contains(&side);
+    (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && fits(number(16)?) && fits(number(20)?)).then_some(Png(bytes))
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut rest, mut bits) = (0_u32, 0);
+    for letter in text.trim_end_matches('=').bytes() {
+        let value = match letter {
+            b'A'..=b'Z' => letter - b'A',
+            b'a'..=b'z' => letter - b'a' + 26,
+            b'0'..=b'9' => letter - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        rest = rest << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((rest >> bits) as u8);
+            rest &= (1 << bits) - 1;
+        }
+    }
+    Some(bytes)
 }
 
 /// What the page is told.
@@ -67,6 +148,8 @@ pub enum Word {
     Download { id: u64, file: downloads::File, state: downloads::State },
     /// A link leads to this place in the website.
     Go(String),
+    /// Somebody has clicked the notification with this key.
+    Clicked(String),
 }
 
 impl Word {
@@ -82,6 +165,7 @@ impl Word {
                 ("download", json!({ "id": id, "filename": name, "received": received, "total": total, "state": state }))
             }
             Word::Go(route) => ("go", json!(route)),
+            Word::Clicked(key) => ("clicked", json!(key)),
         };
         json!({ "word": word, "value": value })
     }
@@ -171,7 +255,8 @@ mod tests {
     use super::*;
 
     const SERVER: &str = "https://chat.example.com";
-    const PNG: &str = "data:image/png;base64,iVBORw0KGgo=";
+    /// One red dot.
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
     const ENGINE: Engine = Engine {
         send: "(text) => window.send(text)",
         missing: &["PublicKeyCredential"],
@@ -184,14 +269,63 @@ mod tests {
     }
 
     #[test]
-    fn the_website_can_ask_for_five_things() {
+    fn the_website_can_ask_for_seven_things() {
         assert_eq!(from_server(r#"{"ask":"call","on":true}"#), Some(Ask::Call(true)));
         assert_eq!(from_server(r#"{"ask":"call","on":false}"#), Some(Ask::Call(false)));
         assert_eq!(from_server(r#"{"ask":"servers"}"#), Some(Ask::Servers));
         assert_eq!(from_server(r#"{"ask":"onScreen"}"#), Some(Ask::OnScreen));
         assert_eq!(from_server(r#"{"ask":"idle"}"#), Some(Ask::Idle));
-        let icons = json!({ "ask": "icons", "window": PNG, "tray": PNG }).to_string();
-        assert_eq!(from_server(&icons), Some(Ask::Icons(Icons { window: Some(PNG.into()), tray: Some(PNG.into()) })));
+        let look = json!({ "ask": "look", "window": PNG, "bar": "#0a0f1c" }).to_string();
+        let Some(Ask::Look(Look { icons: Icons { window: Some(window), tray: None }, bar })) = from_server(&look) else {
+            panic!("{look}")
+        };
+        assert_eq!(bar, Some(Colour(0x0a, 0x0f, 0x1c)));
+        assert_eq!((window.0.len(), &window.0[..4], &window.0[65..]), (70, &b"\x89PNG"[..], &b"D\xaeB`\x82"[..]));
+    }
+
+    #[test]
+    fn a_notification_has_a_key_and_no_more_text_than_anybody_reads() {
+        let note = |key: &str, text: &str| {
+            let message = json!({ "ask": "notify", "key": key, "title": text, "body": text, "stays": true });
+            from_server(&message.to_string())
+        };
+        let Some(Ask::Notify(it)) = note("tag 1", "Sam: hä\u{1F600}") else { panic!() };
+        assert_eq!(it, Note { key: "tag 1".into(), title: "Sam: hä\u{1F600}".into(), body: "Sam: hä\u{1F600}".into(), stays: true });
+        let Some(Ask::Notify(it)) = note("tag 1", &"ä".repeat(5_000)) else { panic!() };
+        assert_eq!((it.title.chars().count(), it.body.chars().count()), (200, 1_000));
+        assert_eq!(note("", "text"), None);
+        assert_eq!(note(&"x".repeat(201), "text"), None);
+        assert_eq!(from_server(r#"{"ask":"notify","key":"x"}"#), None);
+        assert_eq!(from_server(r#"{"ask":"takeBack","key":"tag 1"}"#), Some(Ask::TakeBack("tag 1".into())));
+        assert_eq!(from_server(r#"{"ask":"takeBack"}"#), None);
+    }
+
+    #[test]
+    fn only_a_small_picture_is_an_icon() {
+        let icon = |address: &str| {
+            let look = json!({ "ask": "look", "window": address, "tray": 3, "bar": "red" }).to_string();
+            let Some(Ask::Look(Look { icons, bar: None })) = from_server(&look) else { panic!("{address}") };
+            assert_eq!(icons.tray, None);
+            icons.window.is_some()
+        };
+        assert!(icon(PNG));
+        // In the same place as the 1 x 1 of the red dot: 1024 and 1025 dots wide, and none at all.
+        assert!(icon(&PNG.replace("SUhEUgAAAAEAAAAB", "SUhEUgAABAAAAAAB")));
+        assert!(!icon(&PNG.replace("SUhEUgAAAAEAAAAB", "SUhEUgAABAEAAAAB")));
+        assert!(!icon(&PNG.replace("SUhEUgAAAAEAAAAB", "SUhEUgAAAAAAAAAB")));
+        for other in ["file:///etc/passwd", "data:image/png;base64,", "data:image/png;base64,iVBORw0KGgo=", "data:image/png;base64,$", "data:image/svg+xml,<svg/>", ""] {
+            assert!(!icon(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn base64_is_read_to_the_last_byte() {
+        for (text, is) in [("", &b""[..]), ("TQ==", b"M"), ("TWE=", b"Ma"), ("TWFu", b"Man"), ("+/+/", &[0xfb, 0xff, 0xbf])] {
+            assert_eq!(base64(text).as_deref(), Some(is), "{text}");
+        }
+        for wrong in ["T W", "TQ=Q", "TQ\n", "é"] {
+            assert_eq!(base64(wrong), None, "{wrong}");
+        }
     }
 
     #[test]
@@ -209,8 +343,6 @@ mod tests {
         ] {
             assert_eq!(from_server(text), None, "{text}");
         }
-        let strange = json!({ "ask": "icons", "window": "file:///etc/passwd", "tray": 3 }).to_string();
-        assert_eq!(from_server(&strange), Some(Ask::Icons(Icons { window: None, tray: None })));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use windows::core::{HSTRING, Interface, PWSTR, Result, w};
 use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 use zekktris_desktop::app::{FromPage, Key, Step};
-use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk, Word};
+use zekktris_desktop::bridge::{self, Ask, Engine, Moved, Sender, ServerAsk, Word};
 use zekktris_desktop::downloads::{self, File};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::server::NoReply;
@@ -130,6 +130,7 @@ impl Website {
             tell: Box::new(tell),
             at_home: Cell::new(false),
             address: RefCell::default(),
+            refused: RefCell::default(),
             came_with: Cell::new(0),
             arrives: Cell::new(false),
             notice: RefCell::default(),
@@ -256,6 +257,8 @@ struct Guard {
     at_home: Cell<bool>,
     /// Where it is, or wants to go.
     address: RefCell<String>,
+    /// Where it wanted to go and may not.
+    refused: RefCell<String>,
     /// The number of the wish that brought the page which is there now.
     came_with: Cell<u64>,
     /// A page of the server is there, or the browser's own in its place, and the app hasn't heard of it yet.
@@ -273,6 +276,8 @@ struct Guard {
 /// A file on its way.
 struct Saving {
     id: u64,
+    address: String,
+    target: PathBuf,
     download: ICoreWebView2DownloadOperation,
 }
 
@@ -338,6 +343,8 @@ impl Guard {
             web.add_NavigationStarting(&NavigationStartingEventHandler::create(on(self, Guard::wants_to_go)), token)?;
             web.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(on(self, Guard::frame_wants_to_go)), token)?;
             web.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(on(self, Guard::wants_a_window)), token)?;
+            web.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT)?;
+            web.add_WebResourceRequested(&WebResourceRequestedEventHandler::create(on(self, Guard::asks_a_server)), token)?;
             web.add_ContentLoading(&ContentLoadingEventHandler::create(on(self, Guard::is_there)), token)?;
             web.add_SourceChanged(&SourceChangedEventHandler::create(on(self, Guard::is_elsewhere)), token)?;
             web.add_NavigationCompleted(&NavigationCompletedEventHandler::create(on(self, Guard::is_complete)), token)?;
@@ -382,17 +389,39 @@ impl Guard {
         if self.notice.borrow().is_some() && address.starts_with("data:text/html") {
             return Ok(());
         }
-        match trust::way(&address, Place::Window, false, &self.server, self.at_home.get()) {
-            Way::Open => {
-                self.address.replace(address);
-                return Ok(());
-            }
+        let way = trust::way(&address, Place::Window, false, &self.server, self.at_home.get());
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!("Wants({address}: {way:?})"));
+        if way == Way::Open {
+            self.address.replace(address);
+            return Ok(());
+        }
+        self.refused.replace(address.clone());
+        match way {
             Way::Leave => self.tell(FromPage::Leaves(address)),
             Way::Moved => self.tell(FromPage::Moved(address)),
-            Way::Save | Way::Nowhere => {}
+            Way::Servers => self.tell(FromPage::Asks(Ask::Servers)),
+            Way::Open | Way::Save | Way::Nowhere => {}
         }
         // SAFETY: the answer to the wish, given once.
         unsafe { wish.SetCancel(true) }
+    }
+
+    /// The browser has begun to ask the other server all the same. A link that is good for one time would be used up when
+    /// it opens in the person's own browser.
+    fn asks_a_server(self: &Rc<Guard>, view: &ICoreWebView2, what: &ICoreWebView2WebResourceRequestedEventArgs) -> Result<()> {
+        // SAFETY: reads where the request goes, and answers in the place of that server.
+        unsafe {
+            let request = what.Request()?;
+            let address = text(|it| request.Uri(it))?;
+            #[cfg(feature = "stand-in")]
+            crate::stand_in::note(format!("Asks({address}: {})", address == *self.refused.borrow()));
+            if address == *self.refused.borrow() {
+                let environment = view.cast::<ICoreWebView2_2>()?.Environment()?;
+                what.SetResponse(&environment.CreateWebResourceResponse(None, 204, w!("Not here"), w!(""))?)?;
+            }
+        }
+        Ok(())
     }
 
     fn frame_wants_to_go(self: &Rc<Guard>, _: &ICoreWebView2, wish: &ICoreWebView2NavigationStartingEventArgs) -> Result<()> {
@@ -555,6 +584,8 @@ impl Guard {
             return;
         }
         self.tell(FromPage::Silent(true));
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note("Hangs".to_owned());
         let guard = self.clone();
         let answered = ExecuteScriptCompletedHandler::create(Box::new(move |result, _| {
             if result.is_ok() && guard.silent.take() {
@@ -697,10 +728,17 @@ impl Guard {
             // SAFETY: the answer, given once.
             return unsafe { file.SetCancel(true) };
         }
+        #[cfg(feature = "stand-in")]
+        crate::stand_in::note(format!(
+            "File({address} {suggested:?} {} of {total}, before: {:?})",
+            received(&download),
+            self.files.borrow().iter().map(|file| (file.id, received(&file.download))).collect::<Vec<_>>()
+        ));
+        if let Some(before) = self.broke_off(&address, &download) {
+            return self.take_care_of(Saving { download, ..before }, file);
+        }
         let id = self.files_so_far.get() + 1;
         self.files_so_far.set(id);
-        #[cfg(feature = "stand-in")]
-        crate::stand_in::note(format!("File({id} {total} {address})"));
         let name = suggested.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let begins = Step::Begins(File { name, received: 0, total: total.try_into().unwrap_or(0) });
         // SAFETY: the file waits until this is completed, which happens exactly once: `system` promises it.
@@ -708,7 +746,7 @@ impl Guard {
         let (guard, file) = (self.clone(), file.clone());
         let chosen = self.waiting(move |target: Option<PathBuf>| {
             guard.tell(FromPage::Download { id, step: begins });
-            let goes_on = target.is_some_and(|target| guard.take_care_of(id, &download, &file, &target).is_ok());
+            let goes_on = target.is_some_and(|target| guard.take_care_of(Saving { id, address, target, download }, &file).is_ok());
             if !goes_on {
                 // SAFETY: the answer, given once.
                 let _ = unsafe { file.SetCancel(true) };
@@ -721,32 +759,33 @@ impl Guard {
         Ok(())
     }
 
+    /// When the line breaks the browser asks for the file again by itself, a few times, and each time that comes as a new
+    /// one. Both tell of the same bytes then, so nobody is asked again where it goes.
+    fn broke_off(&self, address: &str, download: &ICoreWebView2DownloadOperation) -> Option<Saving> {
+        let mut files = self.files.borrow_mut();
+        let at = files.iter().position(|file| file.address == address && received(&file.download) == received(download))?;
+        Some(files.remove(at))
+    }
+
     /// The browser lets it grow under another name. A file with the same name isn't touched until it is whole.
-    fn take_care_of(
-        self: &Rc<Guard>,
-        id: u64,
-        download: &ICoreWebView2DownloadOperation,
-        file: &ICoreWebView2DownloadStartingEventArgs,
-        target: &std::path::Path,
-    ) -> Result<()> {
-        let guard = self.clone();
+    fn take_care_of(self: &Rc<Guard>, saving: Saving, file: &ICoreWebView2DownloadStartingEventArgs) -> Result<()> {
+        let (guard, id) = (self.clone(), saving.id);
         let changed = StateChangedEventHandler::create(Box::new(move |download, _| download.map_or(Ok(()), |download| guard.file_changed(id, &download))));
         // SAFETY: the handler takes what the event gives, and goes with the download.
         unsafe {
-            file.SetResultFilePath(&HSTRING::from(target))?;
-            download.add_StateChanged(&changed, &mut 0)?;
+            file.SetResultFilePath(&HSTRING::from(saving.target.as_path()))?;
+            saving.download.add_StateChanged(&changed, &mut 0)?;
         }
-        self.files.borrow_mut().push(Saving { id, download: download.clone() });
+        self.files.borrow_mut().push(saving);
         Ok(())
     }
 
     fn look_at_files(&self) {
         for file in self.files.borrow().iter() {
-            // SAFETY: reads two numbers. A size that nobody knows is below zero.
-            let (received, total) =
-                unsafe { (value(|it| file.download.BytesReceived(it)), value(|it| file.download.TotalBytesToReceive(it))) };
-            let count = |n: Result<i64>| n.ok().and_then(|n| n.try_into().ok()).unwrap_or(0);
-            self.tell(FromPage::Download { id: file.id, step: Step::Grew { received: count(received), total: count(total) } });
+            // SAFETY: reads a number. A size that nobody knows is below zero.
+            let total = value(|it| unsafe { file.download.TotalBytesToReceive(it) }).unwrap_or(0);
+            let step = Step::Grew { received: received(&file.download), total: total.try_into().unwrap_or(0) };
+            self.tell(FromPage::Download { id: file.id, step });
         }
     }
 
@@ -779,6 +818,11 @@ impl Guard {
         // SAFETY: nothing to hold.
         if how == downloads::State::Interrupted { unsafe { download.Cancel() } } else { Ok(()) }
     }
+}
+
+fn received(download: &ICoreWebView2DownloadOperation) -> u64 {
+    // SAFETY: reads a number.
+    value(|it| unsafe { download.BytesReceived(it) }).ok().and_then(|n: i64| n.try_into().ok()).unwrap_or(0)
 }
 
 // ── The browser's words, in ours ──
@@ -911,6 +955,14 @@ mod stand_in {
 
     impl Website {
         pub fn ask(&self, script: &str, answer: impl FnOnce(Answer) + 'static) {
+            if script == "the developer tools" {
+                let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, said| {
+                    answer(Ok(Value::String(said)));
+                    Ok(())
+                }));
+                let _ = unsafe { self.view().webview().CallDevToolsProtocolMethod(w!("Runtime.evaluate"), w!("{\"expression\":\"0\"}"), &done) };
+                return;
+            }
             ask(&self.view(), script, answer);
         }
 

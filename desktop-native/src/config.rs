@@ -44,6 +44,26 @@ pub struct Screen {
     pub scale: f64,
 }
 
+/// Red, green, blue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour(pub u8, pub u8, pub u8);
+
+impl Colour {
+    /// "#0a0f1c", as the web writes it.
+    pub fn read(text: &str) -> Option<Colour> {
+        let digits = text.strip_prefix('#').filter(|it| it.len() == 6 && it.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let [_, red, green, blue] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+        Some(Colour(red, green, blue))
+    }
+
+    fn write(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
+    }
+}
+
+/// The background of the website in its first theme, and of the page for choosing a server.
+pub const BUILT_IN_BAR: Colour = Colour(0x0a, 0x0f, 0x1c);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub bounds: Bounds,
@@ -53,6 +73,8 @@ pub struct Settings {
     pub open_at_login: bool,
     /// 0 is the normal size.
     pub zoom: f64,
+    /// Of the bar at the top of the window: the last one the website named, so that it is right from the start.
+    pub bar: Colour,
     /// `None`: zekktris.com.
     server: Option<String>,
     /// Everything the file says and this version doesn't know.
@@ -67,6 +89,7 @@ impl Default for Settings {
             close_to_tray: true,
             open_at_login: false,
             zoom: 0.0,
+            bar: BUILT_IN_BAR,
             server: None,
             rest: Map::new(),
         }
@@ -99,6 +122,7 @@ impl Settings {
             close_to_tray: take("closeToTray").as_bool().unwrap_or(built_in.close_to_tray),
             open_at_login: take("openAtLogin").as_bool().unwrap_or(built_in.open_at_login),
             zoom: take("zoomLevel").as_f64().map_or(built_in.zoom, |z| z.clamp(*ZOOM.start(), *ZOOM.end())),
+            bar: take("barColour").as_str().and_then(Colour::read).unwrap_or(built_in.bar),
             server: take("serverUrl").as_str().and_then(|s| server::origin(s).ok()).filter(|s| s != server::DEFAULT),
             rest: all,
         }
@@ -115,6 +139,7 @@ impl Settings {
         all.insert("closeToTray".into(), self.close_to_tray.into());
         all.insert("openAtLogin".into(), self.open_at_login.into());
         all.insert("zoomLevel".into(), self.zoom.into());
+        all.insert("barColour".into(), self.bar.write().into());
         if let Some(server) = &self.server {
             all.insert("serverUrl".into(), server.as_str().into());
         }
@@ -196,7 +221,8 @@ mod tests {
 
     #[test]
     fn what_is_written_is_read_again() {
-        let mut settings = Settings { maximized: true, zoom: -0.5, open_at_login: true, ..Settings::default() };
+        let bar = Colour(0, 16, 255);
+        let mut settings = Settings { maximized: true, zoom: -0.5, open_at_login: true, bar, ..Settings::default() };
         settings.choose_server("http://192.168.1.20:5550");
         assert_eq!(Settings::read(&settings.write()), settings);
         settings.bounds = bounds(-1200.0, 30.5, 800.0, 700.0);
@@ -220,6 +246,14 @@ mod tests {
         for server in ["http://chat.example.com", "file:///etc/passwd", "", "zekktris.com"] {
             let settings = Settings::read(&json!({ "serverUrl": server }).to_string());
             assert_eq!(settings.server(), server::DEFAULT, "{server}");
+        }
+    }
+
+    #[test]
+    fn a_colour_is_read_as_the_web_writes_it() {
+        assert_eq!(Colour::read("#0a0F1c"), Some(Colour(10, 15, 28)));
+        for text in ["", "#", "#000", "0a0f1c", "#0a0f1c00", "#+a0f1c", "#0a0f1é", "red"] {
+            assert_eq!(Colour::read(text), None, "{text}");
         }
     }
 

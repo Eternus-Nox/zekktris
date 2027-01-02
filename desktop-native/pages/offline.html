@@ -15,7 +15,8 @@
       a { display: inline-block; padding: 10px 20px; border-radius: 9px; background: #3dd7ec; color: #04111a;
         font-size: 14px; font-weight: 600; text-decoration: none; cursor: default; }
       a:focus-visible { outline: 2px solid #3dd7ec; outline-offset: 3px; }
-      small { display: block; margin-top: 18px; font-size: 12px; color: #7f8db0; }
+      small { display: block; margin: 18px 0; font-size: 12px; color: #7f8db0; }
+      .quiet { padding: 4px 8px; background: none; color: #3dd7ec; font-size: 13px; font-weight: 500; }
     </style>
   </head>
   <body>
@@ -24,6 +25,7 @@
       <p>{text}</p>
       <a href="{address}">Try now</a>
       <small>{again}</small>
+      <a href="{servers}" class="quiet">Choose another server</a>
     </main>
   </body>
 </html>

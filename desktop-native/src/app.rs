@@ -4,9 +4,11 @@
 //!
 //! There are no timers to stop again: `wake_at` says when `Event::Time` is due, by what the state is at that moment.
 
-use crate::bridge::{Ask, Icons, Moved, ServerAsk, Word};
-use crate::config::{self, Bounds, Screen, Settings, ZOOM};
+use crate::bridge::{Ask, Icons, Moved, Note, ServerAsk, Word};
+use crate::config::{self, Bounds, Colour, Screen, Settings, ZOOM};
 use crate::downloads::{self, Bar, File, TELL_EVERY};
+use crate::idle::{Idle, Sample};
+use crate::menu::{self, Choice, Entry};
 use crate::notice::{self, Why};
 use crate::{Ms, server, title, trust};
 use std::{collections::BTreeMap, mem};
@@ -21,12 +23,19 @@ pub enum Event {
     Page(FromPage),
     /// From the small window in which somebody chooses a server.
     ServerWindow(ServerAsk),
+    /// In the tray's menu, or in the menu bar.
+    Chosen(Choice),
+    /// The notification with this key.
+    Clicked(String),
+    /// Whether Zekktris starts with the computer, by the system's own word. It can be switched off there too.
+    StartsAtLogin(bool),
+    /// It did, just now. Only where the system doesn't say so with `Start::hidden`.
+    StartedAtLogin,
     /// The answer to `Do::Find`: a server's origin, or what to tell the person.
     Found(Result<String, String>),
     /// The answer to `Do::Check`.
     Checked(bool),
-    /// The computer is left alone, or in use again.
-    Idle(bool),
+    Computer(Computer),
     /// The moment `wake_at` named has come.
     Time,
     Quit,
@@ -38,8 +47,22 @@ pub enum Window {
     /// It was moved or has another size. Not while it is minimized or fills the screen.
     Placed { bounds: Bounds, maximized: bool },
     CloseAsked,
-    /// Whether anybody can see it.
-    OnScreen(bool),
+    /// Shown and not minimized. Other windows may lie over it.
+    Shown(bool),
+    /// Whether somebody uses it right now, and no other program.
+    InFront(bool),
+}
+
+/// What happens to the computer. `None`: it couldn't be read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Computer {
+    /// The answer to `Do::ReadComputer`.
+    Is(Option<Sample>),
+    Locked,
+    Unlocked(Option<Sample>),
+    /// Or only its screens are dark.
+    Asleep,
+    Awake(Option<Sample>),
 }
 
 /// What the engine says about the main window's page.
@@ -121,9 +144,28 @@ pub enum Do {
     Check(String),
     /// `Step::Grew` follows for every download.
     LookAtDownloads,
+    /// Tells the engine that what the website stored is still needed.
+    StillUsed,
     Bar(Bar),
+    /// What the tray's menu holds from now on.
+    Tray(Vec<Entry>),
+    /// Has the system start Zekktris at login, or no more. `Event::StartsAtLogin` follows.
+    StartAtLogin(bool),
+    /// The window's title.
+    Title(String),
     Unread(u32),
+    /// The icon asks for somebody, or no more.
+    AskForALook(bool),
+    Notify(Note),
+    TakeBack(String),
+    /// The app's icon, in the colours of the theme.
     Icons(Icons),
+    /// The bar at the top of the window has this one.
+    Colour(Colour),
+    /// `Computer::Is` follows.
+    ReadComputer,
+    /// The computer doesn't fall asleep by itself: somebody is in a call.
+    StayAwake(bool),
     /// Writes `State::settings` down.
     Save,
     StartAgain,
@@ -138,6 +180,11 @@ const TWICE: Ms = 30_000;
 const HANGS: Ms = 45_000;
 /// The window's place is written down once it has stood still for this long.
 const SETTLED: Ms = 1_000;
+/// Seconds without a touch until the computer counts as left alone.
+const LEFT_ALONE: u64 = 600;
+/// How often the program looks at the computer.
+const READ_EVERY: Ms = 30_000;
+const DAY: Ms = 24 * 60 * 60 * 1_000;
 /// What one press of a key adds to `Settings::zoom`.
 const LARGER: f64 = 0.5;
 
@@ -187,9 +234,17 @@ pub struct State {
     silent_since: Option<Ms>,
     ended_at: Option<Ms>,
     unread: u32,
+    /// The window is shown,
+    shown: bool,
+    /// and somebody can see it: that also depends on the computer.
     on_screen: bool,
+    in_front: bool,
     full_screen: FullScreen,
-    idle: bool,
+    idle: Idle,
+    left_alone: bool,
+    read_at: Ms,
+    /// When the engine hears again that the website is still used.
+    used_at: Ms,
     downloads: BTreeMap<u64, Download>,
     look_at: Option<Ms>,
     server_window: ServerWindow,
@@ -216,9 +271,14 @@ impl State {
             silent_since: None,
             ended_at: None,
             unread: 0,
+            shown: false,
             on_screen: false,
+            in_front: false,
             full_screen: FullScreen::default(),
-            idle: false,
+            idle: Idle::new(LEFT_ALONE),
+            left_alone: false,
+            read_at: 0,
+            used_at: 0,
             downloads: BTreeMap::new(),
             look_at: None,
             server_window: ServerWindow::Closed,
@@ -231,22 +291,44 @@ impl State {
     }
 
     pub fn step(&mut self, event: Event, now: Ms) -> Vec<Do> {
+        let was_in_call = self.in_call;
+        let mut todo = self.hear(event, now);
+        // A call ends in many ways, also with the page it was in.
+        if self.in_call != was_in_call {
+            todo.push(Do::StayAwake(self.in_call));
+        }
+        todo
+    }
+
+    fn hear(&mut self, event: Event, now: Ms) -> Vec<Do> {
         match event {
             Event::Ready(screens) => self.begin(&screens),
             Event::Called(link) => self.called(link.as_deref()),
             Event::Window(window) => self.window(window, now),
             Event::Page(page) => self.page(page, now),
             Event::ServerWindow(ask) => self.server_asked(ask),
+            Event::Chosen(choice) => self.chosen(choice, now),
+            Event::Clicked(key) => self.clicked(key),
+            Event::StartsAtLogin(is) => self.starts_at_login(is),
+            Event::StartedAtLogin => {
+                self.hidden = true;
+                vec![]
+            }
             Event::Found(found) => self.found(found),
             Event::Checked(good) => self.checked(good),
-            Event::Idle(idle) => self.left_alone(idle),
+            Event::Computer(computer) => self.computer(computer, now),
             Event::Time => self.time(now),
             Event::Quit => self.quit(),
         }
     }
 
-    /// When `Event::Time` is due. `None`: not before something else happens.
-    pub fn wake_at(&self) -> Option<Ms> {
+    /// When `Event::Time` is due.
+    pub fn wake_at(&self) -> Ms {
+        self.due().map_or(self.read_at, |at| at.min(self.read_at))
+    }
+
+    /// The first of what waits for its time, apart from the look at the computer.
+    fn due(&self) -> Option<Ms> {
         let again_at = match &self.shows {
             Shows::Notice { again_at, .. } => *again_at,
             _ => None,
@@ -262,6 +344,7 @@ impl State {
         if !self.hidden {
             todo.push(Do::Show);
         }
+        todo.push(self.tray());
         todo
     }
 
@@ -318,16 +401,76 @@ impl State {
             }
             Window::CloseAsked if self.settings.close_to_tray => vec![Do::Hide],
             Window::CloseAsked => self.quit(),
-            Window::OnScreen(is) if is == self.on_screen => vec![],
-            Window::OnScreen(is) => {
-                self.on_screen = is;
-                self.tell(Word::OnScreen { is, now: false })
+            Window::Shown(is) => {
+                self.shown = is;
+                self.look()
+            }
+            Window::InFront(is) => {
+                self.in_front = is;
+                vec![]
             }
         }
     }
 
-    fn left_alone(&mut self, is: bool) -> Vec<Do> {
-        if mem::replace(&mut self.idle, is) == is { vec![] } else { self.tell(Word::Idle { is, now: false }) }
+    // ── The menus ──
+
+    fn chosen(&mut self, choice: Choice, now: Ms) -> Vec<Do> {
+        match choice {
+            Choice::Open => self.called(None),
+            Choice::Servers => self.choose_server(),
+            Choice::StartAtLogin => vec![Do::StartAtLogin(!self.settings.open_at_login)],
+            Choice::CloseToTray => {
+                self.settings.close_to_tray = !self.settings.close_to_tray;
+                vec![Do::Save, self.tray()]
+            }
+            Choice::Quit => self.quit(),
+            Choice::Key(key) => self.pressed(key, now),
+        }
+    }
+
+    /// The website leads to what it is about, and for that somebody has to see the window.
+    fn clicked(&mut self, key: String) -> Vec<Do> {
+        let mut todo = self.called(None);
+        if self.begun {
+            todo.append(&mut self.tell(Word::Clicked(key)));
+        }
+        todo
+    }
+
+    fn starts_at_login(&mut self, is: bool) -> Vec<Do> {
+        let before = mem::replace(&mut self.settings.open_at_login, is);
+        let mut todo = if is == before { vec![] } else { vec![Do::Save] };
+        // Also when it is as before: somebody has just clicked, and the system may have said no.
+        if self.begun {
+            todo.push(self.tray());
+        }
+        todo
+    }
+
+    fn tray(&self) -> Do {
+        Do::Tray(menu::tray(&self.settings))
+    }
+
+    fn computer(&mut self, computer: Computer, now: Ms) -> Vec<Do> {
+        let idle = match computer {
+            Computer::Is(sample) => self.idle.read(sample, now),
+            Computer::Locked => Some(self.idle.lock(now)),
+            Computer::Unlocked(sample) => Some(self.idle.unlock(sample, now)),
+            Computer::Asleep => Some(self.idle.sleep(now)),
+            Computer::Awake(sample) => Some(self.idle.wake(sample, now)),
+        };
+        let mut todo = self.look();
+        if let Some(is) = idle.filter(|is| *is != self.left_alone) {
+            self.left_alone = is;
+            todo.append(&mut self.tell(Word::Idle { is, now: false }));
+        }
+        todo
+    }
+
+    /// Whether somebody can see the window. By this the website counts a person as online.
+    fn look(&mut self) -> Vec<Do> {
+        let is = self.shown && !self.idle.screen_off();
+        if mem::replace(&mut self.on_screen, is) == is { vec![] } else { self.tell(Word::OnScreen { is, now: false }) }
     }
 
     /// Only the website listens. It asks for what it missed.
@@ -337,8 +480,8 @@ impl State {
 
     fn page(&mut self, page: FromPage, now: Ms) -> Vec<Do> {
         match page {
-            FromPage::Asks(ask) => self.asked(ask),
-            FromPage::Title(title) => self.titled(&title),
+            FromPage::Asks(ask) => self.asked(ask, now),
+            FromPage::Title(title) => self.titled(title),
             FromPage::Opened => self.opened(),
             FromPage::Failed { why, address } => self.failed(why, &address, now),
             FromPage::Leaves(address) => trust::outside(&address).map(Do::Outside).into_iter().collect(),
@@ -347,7 +490,7 @@ impl State {
             FromPage::Waits(waits) => {
                 self.waits = if waits { self.waits + 1 } else { self.waits.saturating_sub(1) };
                 // Nobody can answer what nobody sees.
-                if waits && !self.on_screen { vec![Do::Show] } else { vec![] }
+                if waits && !self.shown { vec![Do::Show] } else { vec![] }
             }
             FromPage::Silent(silent) => {
                 self.silent_since = silent.then(|| self.silent_since.unwrap_or(now));
@@ -386,22 +529,43 @@ impl State {
         if fills(before) == fills(wanted) { vec![] } else { vec![Do::FullScreen(fills(wanted))] }
     }
 
-    fn asked(&mut self, ask: Ask) -> Vec<Do> {
+    fn asked(&mut self, ask: Ask, now: Ms) -> Vec<Do> {
         match ask {
-            Ask::Icons(icons) => vec![Do::Icons(icons)],
+            Ask::Look(look) => {
+                let mut todo = vec![Do::Icons(look.icons)];
+                if let Some(bar) = look.bar.filter(|bar| *bar != self.settings.bar) {
+                    self.settings.bar = bar;
+                    self.save_at = Some(now + SETTLED);
+                    todo.push(Do::Colour(bar));
+                }
+                todo
+            }
+            Ask::Notify(note) => vec![Do::Notify(note)],
+            Ask::TakeBack(key) => vec![Do::TakeBack(key)],
             Ask::Call(on) => {
                 self.in_call = on;
                 vec![]
             }
             Ask::Servers => self.choose_server(),
             Ask::OnScreen => self.tell(Word::OnScreen { is: self.on_screen, now: true }),
-            Ask::Idle => self.tell(Word::Idle { is: self.idle, now: true }),
+            Ask::Idle => self.tell(Word::Idle { is: self.left_alone, now: true }),
         }
     }
 
-    fn titled(&mut self, title: &str) -> Vec<Do> {
-        let unread = title::unread(title);
-        if mem::replace(&mut self.unread, unread) == unread { vec![] } else { vec![Do::Unread(unread)] }
+    fn titled(&mut self, title: String) -> Vec<Do> {
+        let unread = title::unread(&title);
+        let before = mem::replace(&mut self.unread, unread);
+        let mut todo = if title.is_empty() { vec![] } else { vec![Do::Title(title)] };
+        if unread != before {
+            todo.push(Do::Unread(unread));
+        }
+        if unread > before && !self.in_front {
+            todo.push(Do::AskForALook(true));
+        } else if unread == 0 && before > 0 {
+            // Somebody has read it all elsewhere.
+            todo.push(Do::AskForALook(false));
+        }
+        todo
     }
 
     /// A new page knows nothing of what the one before it did.
@@ -477,6 +641,14 @@ impl State {
 
     fn time(&mut self, now: Ms) -> Vec<Do> {
         let mut todo = vec![];
+        if now >= self.read_at {
+            self.read_at = now + READ_EVERY;
+            todo.push(Do::ReadComputer);
+            if now >= self.used_at {
+                self.used_at = now + DAY;
+                todo.push(Do::StillUsed);
+            }
+        }
         if is_due(&mut self.save_at, now) {
             todo.push(Do::Save);
         }
@@ -585,6 +757,7 @@ fn is_due(at: &mut Option<Ms>, now: Ms) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::{Look, Png};
     use crate::config::{Point, Size};
 
     const SERVER: &str = "https://chat.example.com";
@@ -611,10 +784,18 @@ mod tests {
 
     /// An app whose window shows the website.
     fn running() -> State {
+        let mut app = begun();
+        app.step(Event::Window(Window::Shown(true)), 0);
+        app.step(says(FromPage::Opened), 0);
+        app
+    }
+
+    /// The window is there, but no page yet.
+    fn begun() -> State {
         let mut app = State::new(settings(), Start::default());
         app.step(Event::Ready(vec![SCREEN]), 0);
-        app.step(Event::Window(Window::OnScreen(true)), 0);
-        app.step(says(FromPage::Opened), 0);
+        // Most of these aren't about the look at the computer.
+        app.read_at = Ms::MAX;
         app
     }
 
@@ -625,16 +806,20 @@ mod tests {
         let mut app = State::new(settings(), Start::default());
         let todo = app.step(Event::Ready(vec![SCREEN]), 0);
         assert!(matches!(todo[0], Do::MakeWindow { maximized: false, zoom: 1.0, .. }));
-        assert_eq!(todo[1..], [open("/"), Do::Show]);
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(todo[1..3], [open("/"), Do::Show]);
+        assert_eq!(app.due(), None);
     }
 
     #[test]
     fn at_login_the_window_stays_hidden() {
-        let mut app = State::new(settings(), Start { hidden: true, link: None });
-        assert!(!app.step(Event::Ready(vec![SCREEN]), 0).contains(&Do::Show));
-        // Until somebody opens the app.
-        assert_eq!(app.step(Event::Called(None), 0), [Do::Show]);
+        let given = State::new(settings(), Start { hidden: true, link: None });
+        let mut told = State::new(settings(), Start::default());
+        assert_eq!(told.step(Event::StartedAtLogin, 0), []);
+        for mut app in [given, told] {
+            assert!(!app.step(Event::Ready(vec![SCREEN]), 0).contains(&Do::Show));
+            // Until somebody opens the app.
+            assert_eq!(app.step(Event::Called(None), 0), [Do::Show]);
+        }
     }
 
     #[test]
@@ -644,7 +829,7 @@ mod tests {
         let mut by_word = State::new(settings(), Start { hidden: true, link: None });
         assert_eq!(by_word.step(link("zekktris://invite/aB3"), 0), []);
         for mut app in [by_hand, by_word] {
-            assert_eq!(app.step(Event::Ready(vec![SCREEN]), 0)[1..], [open("/invite/aB3"), Do::Show]);
+            assert_eq!(app.step(Event::Ready(vec![SCREEN]), 0)[1..3], [open("/invite/aB3"), Do::Show]);
         }
     }
 
@@ -669,8 +854,7 @@ mod tests {
 
     #[test]
     fn a_link_while_there_is_no_page_is_opened_as_soon_as_possible() {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
+        let mut app = begun();
         assert_eq!(app.step(link("zekktris://channel/1"), 0), [Do::Show, open("/channel/1")]);
         app.step(fails(Why::Offline), 0);
         assert_eq!(app.step(link("zekktris://channel/2"), 0), [Do::Show, open("/channel/2")]);
@@ -703,14 +887,14 @@ mod tests {
         for (now, x) in [(0, 10.0), (500, 20.0), (900, 30.0)] {
             assert_eq!(app.step(Event::Window(Window::Placed { bounds: at(x), maximized: false }), now), []);
         }
-        assert_eq!(app.wake_at(), Some(1_900));
+        assert_eq!(app.due(), Some(1_900));
         assert_eq!(app.step(Event::Time, 1_800), []);
         assert_eq!(app.step(Event::Time, 1_900), [Do::Save]);
         assert_eq!(app.settings.bounds, at(30.0));
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(app.due(), None);
         // The same place again is no news.
         app.step(Event::Window(Window::Placed { bounds: at(30.0), maximized: false }), 2_000);
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(app.due(), None);
     }
 
     #[test]
@@ -727,12 +911,91 @@ mod tests {
     fn the_website_is_told_whether_somebody_can_see_it() {
         let mut app = running();
         let hidden = |now| vec![Do::Tell(Word::OnScreen { is: false, now })];
-        assert_eq!(app.step(Event::Window(Window::OnScreen(true)), 0), []);
-        assert_eq!(app.step(Event::Window(Window::OnScreen(false)), 0), hidden(false));
+        assert_eq!(app.step(Event::Window(Window::Shown(true)), 0), []);
+        assert_eq!(app.step(Event::Window(Window::Shown(false)), 0), hidden(false));
         assert_eq!(app.step(says(FromPage::Asks(Ask::OnScreen)), 0), hidden(true));
-        assert_eq!(app.step(Event::Idle(true), 0), [Do::Tell(Word::Idle { is: true, now: false })]);
-        assert_eq!(app.step(Event::Idle(true), 0), []);
+    }
+
+    fn is(untouched: u64, locked: bool) -> Event {
+        Event::Computer(Computer::Is(Some(Sample { untouched, locked })))
+    }
+
+    #[test]
+    fn nobody_sees_a_window_on_a_locked_screen() {
+        let mut app = running();
+        let told = |on_screen, idle| {
+            vec![Do::Tell(Word::OnScreen { is: on_screen, now: false }), Do::Tell(Word::Idle { is: idle, now: false })]
+        };
+        assert_eq!(app.step(Event::Computer(Computer::Locked), 0), told(false, true));
+        // The page asks again when it was loaded anew.
         assert_eq!(app.step(says(FromPage::Asks(Ask::Idle)), 0), [Do::Tell(Word::Idle { is: true, now: true })]);
+        assert_eq!(app.step(Event::Window(Window::Shown(true)), 1_000), []);
+        assert_eq!(app.step(Event::Computer(Computer::Unlocked(None)), 2_000), told(true, false));
+        assert_eq!(app.step(Event::Computer(Computer::Asleep), 3_000), told(false, true));
+        assert_eq!(app.step(Event::Computer(Computer::Awake(None)), 4_000), told(true, false));
+        // Locked before the app started, or without a word of it.
+        assert_eq!(app.step(is(3, true), 5_000), told(false, true));
+        assert_eq!(app.step(is(3, false), 6_000), told(true, false));
+    }
+
+    #[test]
+    fn a_computer_nobody_touches_is_left_alone_but_its_screen_can_be_seen() {
+        let mut app = running();
+        assert_eq!(app.step(is(599, false), 0), []);
+        assert_eq!(app.step(is(600, false), 0), [Do::Tell(Word::Idle { is: true, now: false })]);
+        assert_eq!(app.step(is(630, false), 0), []);
+        assert_eq!(app.step(Event::Computer(Computer::Is(None)), 0), []);
+        assert_eq!(app.step(is(2, false), 0), [Do::Tell(Word::Idle { is: false, now: false })]);
+    }
+
+    #[test]
+    fn the_computer_is_looked_at_from_the_start_and_then_again_and_again() {
+        let mut app = State::new(settings(), Start::default());
+        app.step(Event::Ready(vec![SCREEN]), 0);
+        assert_eq!(app.wake_at(), 0);
+        assert_eq!(app.step(Event::Time, 5), [Do::ReadComputer, Do::StillUsed]);
+        assert_eq!(app.wake_at(), 30_005);
+        assert_eq!(app.step(Event::Time, 30_005), [Do::ReadComputer]);
+        // What is due earlier isn't late because of it.
+        app.step(Event::Window(Window::Placed { bounds: app.settings.bounds, maximized: true }), 31_000);
+        assert_eq!(app.wake_at(), 32_000);
+    }
+
+    #[test]
+    fn once_a_day_the_engine_hears_that_the_website_is_still_used() {
+        let mut app = State::new(settings(), Start::default());
+        let times = (0..3 * DAY).step_by(READ_EVERY as usize);
+        let said: Vec<_> = times.filter(|now| app.step(Event::Time, *now).contains(&Do::StillUsed)).collect();
+        assert_eq!(said, [0, DAY, 2 * DAY]);
+    }
+
+    #[test]
+    fn in_a_call_the_computer_stays_awake() {
+        let mut app = running();
+        let call = |on| says(FromPage::Asks(Ask::Call(on)));
+        assert_eq!(app.step(call(true), 0), [Do::StayAwake(true)]);
+        assert_eq!(app.step(call(true), 0), []);
+        assert_eq!(app.step(call(false), 0), [Do::StayAwake(false)]);
+        // Also when the page is gone that would have said it.
+        for ends in [FromPage::Ended, FromPage::Opened] {
+            app.step(call(true), 0);
+            assert!(app.step(says(ends), 0).contains(&Do::StayAwake(false)));
+        }
+    }
+
+    #[test]
+    fn the_app_takes_the_themes_colours_and_remembers_the_bars() {
+        let mut app = running();
+        let black = Colour(0, 0, 0);
+        let icons = Icons { window: Some(Png(vec![1])), tray: None };
+        let look = |bar| says(FromPage::Asks(Ask::Look(Look { icons: icons.clone(), bar })));
+        let icons = || Do::Icons(icons.clone());
+        assert_eq!(app.step(look(Some(black)), 0), [icons(), Do::Colour(black)]);
+        assert_eq!((app.settings.bar, app.due()), (black, Some(1_000)));
+        app.step(Event::Time, 1_000);
+        assert_eq!(app.step(look(Some(black)), 2_000), [icons()]);
+        assert_eq!(app.step(look(None), 2_000), [icons()]);
+        assert_eq!((app.settings.bar, app.due()), (black, None));
     }
 
     #[test]
@@ -753,7 +1016,7 @@ mod tests {
         let mut press = |key| {
             let todo = app.step(says(FromPage::Pressed(key)), 0);
             assert_eq!(todo, [Do::Zoom(app.settings.zoom_factor())]);
-            assert_eq!(app.wake_at(), Some(1_000));
+            assert_eq!(app.due(), Some(1_000));
             app.settings.zoom
         };
         assert_eq!([press(Key::Larger), press(Key::Larger), press(Key::Smaller), press(Key::Normal)], [0.5, 1.0, 0.5, 0.0]);
@@ -781,12 +1044,11 @@ mod tests {
 
     #[test]
     fn nothing_is_told_to_a_page_that_isnt_the_website() {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
-        assert_eq!(app.step(Event::Window(Window::OnScreen(true)), 0), []);
+        let mut app = begun();
+        assert_eq!(app.step(Event::Window(Window::Shown(true)), 0), []);
         app.step(fails(Why::Offline), 0);
-        assert_eq!(app.step(Event::Window(Window::OnScreen(false)), 0), []);
-        assert_eq!(app.step(Event::Idle(true), 0), []);
+        assert_eq!(app.step(Event::Window(Window::Shown(false)), 0), []);
+        assert_eq!(app.step(Event::Computer(Computer::Locked), 0), []);
     }
 
     // ── The page ──
@@ -800,18 +1062,94 @@ mod tests {
     }
 
     #[test]
-    fn the_number_of_unread_mentions_is_passed_on_when_it_changes() {
+    fn the_title_and_the_number_in_it_are_passed_on() {
         let mut app = running();
+        app.step(Event::Window(Window::InFront(true)), 0);
         let titled = |app: &mut State, title: &str| app.step(says(FromPage::Title(title.into())), 0);
-        assert_eq!(titled(&mut app, "(2) Zekktris"), [Do::Unread(2)]);
-        assert_eq!(titled(&mut app, "(2) #general"), []);
-        assert_eq!(titled(&mut app, "Zekktris"), [Do::Unread(0)]);
+        let shown = |title: &str| Do::Title(title.into());
+        assert_eq!(titled(&mut app, "(2) Zekktris"), [shown("(2) Zekktris"), Do::Unread(2)]);
+        assert_eq!(titled(&mut app, "(2) #general"), [shown("(2) #general")]);
+        // A page that is just loading has none.
+        assert_eq!(titled(&mut app, ""), [Do::Unread(0), Do::AskForALook(false)]);
+    }
+
+    #[test]
+    fn the_icon_asks_for_a_look_when_more_comes_and_nobody_is_there() {
+        let mut app = running();
+        let mut asks = |title: &str, in_front| {
+            app.step(Event::Window(Window::InFront(in_front)), 0);
+            let todo = app.step(says(FromPage::Title(title.into())), 0);
+            todo.into_iter().find_map(|it| if let Do::AskForALook(asks) = it { Some(asks) } else { None })
+        };
+        assert_eq!(asks("(1) Zekktris", true), None);
+        assert_eq!(asks("(2) Zekktris", false), Some(true));
+        // Less is no news, and nothing at all is the end of it.
+        assert_eq!(asks("(1) Zekktris", false), None);
+        assert_eq!(asks("Zekktris", false), Some(false));
+        assert_eq!(asks("Zekktris", false), None);
+    }
+
+    // ── The menus ──
+
+    fn ticked(todo: &[Do], which: Choice) -> Option<bool> {
+        let Some(Do::Tray(entries)) = todo.last() else { return None };
+        entries.iter().find_map(|entry| match entry {
+            Entry::Item { choice, ticked, .. } if *choice == which => *ticked,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn the_tray_does_what_it_says() {
+        let mut app = running();
+        let mut choose = |choice| app.step(Event::Chosen(choice), 0);
+        assert_eq!(choose(Choice::Open), [Do::Show]);
+        assert_eq!(choose(Choice::Key(Key::Reload)), [Do::Reload]);
+        assert_eq!(choose(Choice::Servers), [Do::ServerWindow(None)]);
+        assert_eq!(choose(Choice::Quit), [Do::Save, Do::Quit]);
+    }
+
+    #[test]
+    fn a_click_on_a_notification_shows_the_window_and_then_tells_the_website() {
+        let mut app = running();
+        let click = || Event::Clicked("tag 7".into());
+        assert_eq!(app.step(click(), 0), [Do::Show, Do::Tell(Word::Clicked("tag 7".into()))]);
+        // It has started the app: a new page can't know it.
+        let mut app = State::new(settings(), Start { hidden: true, link: None });
+        assert_eq!(app.step(click(), 0), []);
+        assert_eq!(app.step(Event::Ready(vec![SCREEN]), 0)[1..3], [open("/"), Do::Show]);
+    }
+
+    #[test]
+    fn closing_to_the_tray_can_be_switched_off_and_is_remembered() {
+        let mut app = State::new(settings(), Start::default());
+        assert_eq!(ticked(&app.step(Event::Ready(vec![SCREEN]), 0), Choice::CloseToTray), Some(true));
+        let todo = app.step(Event::Chosen(Choice::CloseToTray), 0);
+        assert_eq!((&todo[0], ticked(&todo, Choice::CloseToTray)), (&Do::Save, Some(false)));
+        assert_eq!(app.step(Event::Window(Window::CloseAsked), 0), [Do::Save, Do::Quit]);
+    }
+
+    #[test]
+    fn whether_it_starts_at_login_is_for_the_system_to_say() {
+        let mut app = State::new(settings(), Start::default());
+        // Somebody has switched it off in the system's own settings.
+        app.settings.open_at_login = true;
+        assert_eq!(app.step(Event::StartsAtLogin(false), 0), [Do::Save]);
+        assert_eq!(ticked(&app.step(Event::Ready(vec![SCREEN]), 0), Choice::StartAtLogin), Some(false));
+        assert_eq!(app.step(Event::Chosen(Choice::StartAtLogin), 0), [Do::StartAtLogin(true)]);
+        assert!(!app.settings.open_at_login, "not before the system has done it");
+        assert_eq!(ticked(&app.step(Event::StartsAtLogin(true), 0), Choice::StartAtLogin), Some(true));
+        assert_eq!(app.step(Event::Chosen(Choice::StartAtLogin), 0), [Do::StartAtLogin(false)]);
+        // It said no: the tick stays.
+        let todo = app.step(Event::StartsAtLogin(true), 0);
+        assert_eq!((todo.len(), ticked(&todo, Choice::StartAtLogin)), (1, Some(true)));
     }
 
     #[test]
     fn without_a_page_it_says_why_and_tries_again_by_itself() {
         let mut app = State::new(settings(), Start { hidden: false, link: Some("zekktris://channel/1".into()) });
         app.step(Event::Ready(vec![SCREEN]), 0);
+        app.read_at = Ms::MAX;
         let address = format!("{SERVER}/channel/1");
         let failed = || says(FromPage::Failed { why: Why::Offline, address: address.clone() });
         assert_eq!(app.step(failed(), 0), [Do::Notice(notice::page(Why::Offline, &address, SERVER))]);
@@ -819,32 +1157,30 @@ mod tests {
         for pause in [5_000, 10_000, 20_000, 40_000, 60_000, 60_000] {
             assert_eq!(app.step(Event::Time, now + pause - 1), []);
             now += pause;
-            assert_eq!(app.wake_at(), Some(now));
+            assert_eq!(app.due(), Some(now));
             assert_eq!(app.step(Event::Time, now), [open("/channel/1")]);
             // It waits for that answer, however long it takes, and the same news isn't shown again.
-            assert_eq!(app.wake_at(), None);
+            assert_eq!(app.due(), None);
             assert_eq!(app.step(failed(), now), []);
         }
         assert_eq!(app.step(fails(Why::Busy(502)), now).len(), 1);
         app.step(says(FromPage::Opened), now);
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(app.due(), None);
     }
 
     #[test]
     fn where_an_empty_page_comes_it_doesnt_try_again_but_says_so_each_time() {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
+        let mut app = begun();
         for _ in 0..2 {
             let todo = app.step(says(FromPage::Failed { why: Why::Refused, address: "about:blank".into() }), 0);
             assert_eq!(todo, [Do::Notice(notice::page(Why::Refused, &format!("{SERVER}/"), SERVER))]);
-            assert_eq!(app.wake_at(), None);
+            assert_eq!(app.due(), None);
         }
     }
 
     #[test]
     fn a_failure_elsewhere_never_changes_where_it_tries_again() {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
+        let mut app = begun();
         app.step(says(FromPage::Failed { why: Why::Offline, address: "https://evil.test/".into() }), 0);
         assert_eq!(app.step(Event::Time, 5_000), [open("/")]);
     }
@@ -856,7 +1192,7 @@ mod tests {
         app.step(says(FromPage::Opened), 100_500);
         let todo = app.step(says(FromPage::Ended), 110_000);
         assert_eq!(todo, [Do::Notice(notice::page(Why::Stopped, &format!("{SERVER}/"), SERVER))]);
-        assert_eq!(app.wake_at(), Some(115_000));
+        assert_eq!(app.due(), Some(115_000));
         // Much later it is a new matter.
         app.step(says(FromPage::Opened), 120_000);
         assert_eq!(app.step(says(FromPage::Ended), 200_000), [Do::Reload]);
@@ -874,7 +1210,7 @@ mod tests {
         let mut app = running();
         app.step(says(FromPage::Silent(true)), 1_000);
         app.step(says(FromPage::Silent(true)), 20_000);
-        assert_eq!(app.wake_at(), Some(46_000));
+        assert_eq!(app.due(), Some(46_000));
         assert_eq!(app.step(Event::Time, 45_999), []);
         assert_eq!(app.step(Event::Time, 46_000), [Do::EndPage]);
         assert_eq!(app.step(says(FromPage::Ended), 46_001), [Do::Reload]);
@@ -885,7 +1221,7 @@ mod tests {
         let mut app = running();
         app.step(says(FromPage::Silent(true)), 0);
         app.step(says(FromPage::Silent(false)), 30_000);
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(app.due(), None);
     }
 
     #[test]
@@ -912,7 +1248,7 @@ mod tests {
         let mut app = running();
         assert_eq!(app.step(says(FromPage::Waits(true)), 0), []);
         app.step(says(FromPage::Waits(false)), 0);
-        app.step(Event::Window(Window::OnScreen(false)), 0);
+        app.step(Event::Window(Window::Shown(false)), 0);
         assert_eq!(app.step(says(FromPage::Waits(true)), 0), [Do::Show]);
     }
 
@@ -943,7 +1279,7 @@ mod tests {
         let told = |received, state| Do::Tell(Word::Download { id: 1, file: file(received), state });
         let progressing = downloads::State::Progressing;
         assert_eq!(app.step(step(Step::Begins(file(0))), 0), [told(0, progressing), Do::Bar(Bar::Part(0.0))]);
-        assert_eq!(app.wake_at(), Some(250));
+        assert_eq!(app.due(), Some(250));
         assert_eq!(app.step(Event::Time, 250), [Do::LookAtDownloads]);
         // Word that comes early moves the bar but not the page.
         assert_eq!(app.step(step(Step::Grew { received: 10, total: 100 }), 200), [Do::Bar(Bar::Part(0.1))]);
@@ -951,7 +1287,7 @@ mod tests {
         assert_eq!(todo, [told(50, progressing), Do::Bar(Bar::Part(0.5))]);
         let completed = downloads::State::Completed;
         assert_eq!(app.step(step(Step::Ends(completed)), 251), [told(50, completed), Do::Bar(Bar::None)]);
-        assert_eq!(app.wake_at(), None);
+        assert_eq!(app.due(), None);
         // Nothing comes after the end.
         assert_eq!(app.step(step(Step::Grew { received: 60, total: 100 }), 900), []);
     }
@@ -1006,8 +1342,7 @@ mod tests {
     }
 
     fn sent_to(address: &str) -> (State, Vec<Do>) {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
+        let mut app = begun();
         let todo = app.step(says(FromPage::Moved(address.into())), 0);
         (app, todo)
     }
@@ -1042,8 +1377,7 @@ mod tests {
 
     #[test]
     fn a_move_that_came_while_the_server_window_was_open_is_found_again() {
-        let mut app = State::new(settings(), Start::default());
-        app.step(Event::Ready(vec![SCREEN]), 0);
+        let mut app = begun();
         app.choose_server();
         assert_eq!(app.step(says(FromPage::Moved("https://elsewhere.test/".into())), 0), []);
         assert_eq!(app.step(CLOSE, 0), [Do::CloseServerWindow, open("/")]);

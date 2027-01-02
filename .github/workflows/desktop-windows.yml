@@ -80,7 +80,7 @@ jobs:
         timeout-minutes: 15
         run: node --test --test-reporter=spec tests/window.mjs
 
-      - name: What the browser does with a file that breaks off
+      - name: What the browser does with addresses it is refused, and when it says that a page hangs
         if: always()
         timeout-minutes: 5
         run: node tests/probe.mjs
@@ -190,6 +190,8 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/zekktris_call
           ZK_LIVEKIT: ${{ runner.temp }}\livekit\livekit-server.exe
+          # The website here offers the other one's picture only while one's own camera is off.
+          ZK_ONE_BY_ONE: 1
         run: |
           (New-Object -ComObject Shell.Application).MinimizeAll()
           node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs

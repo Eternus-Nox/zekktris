@@ -128,6 +128,8 @@ app('the system asks where a file goes, and again before it replaces one', async
   await wait(1_000);
   screen('save as');
   assert.ok(await app.write(place));
+  await wait(500);
+  screen('save as, with another place');
   assert.ok(await app.press('&Save'));
   await until('the file', () => existsSync(place) && readFileSync(place, 'utf8') === 'new');
 
@@ -136,6 +138,7 @@ app('the system asks where a file goes, and again before it replaces one', async
   await question(app);
   await wait(1_000);
   await app.write(place);
+  await wait(500);
   await app.press('&Save');
   await wait(1_000);
   screen('save as, a second time');
@@ -145,10 +148,44 @@ app('the system asks where a file goes, and again before it replaces one', async
   assert.equal(readFileSync(place, 'utf8'), 'old');
 });
 
+const SIZE = 3_000_000;
+app('a file goes on when the line breaks, and nobody is asked a second time', async (app) => {
+  const all = Buffer.from(Array.from({ length: SIZE }, (_, n) => n % 251));
+  const ranges = [];
+  home.pages['/file'] = async (request, answer) => {
+    ranges.push(request.headers.range);
+    const from = Number(/^bytes=(\d+)-/.exec(request.headers.range)?.[1] ?? 0);
+    answer.writeHead(from ? 206 : 200, {
+      'content-type': 'application/octet-stream',
+      'content-disposition': 'attachment; filename="report.bin"',
+      'content-length': SIZE - from,
+      'accept-ranges': 'bytes',
+      etag: '"1"',
+      ...(from && { 'content-range': `bytes ${from}-${SIZE - 1}/${SIZE}` }),
+    });
+    if (from) return answer.end(all.subarray(from));
+    for (let n = 0; n < 5; n++) {
+      answer.write(all.subarray(n * 300_000, (n + 1) * 300_000));
+      await wait(120);
+    }
+    answer.destroy();
+  };
+  const place = join(scratch, 'goes on.bin');
+  await app.place(place);
+  await app.js(`void Object.assign(document.createElement('a'), { href: '/file' }).click()`);
+  await until('all of it', () => app.saw(/^Tell\(Download .*Completed/));
+  assert.ok(readFileSync(place).equals(all));
+  console.log(`it was asked for ${ranges.length} times: ${ranges.join(', ')}`);
+  assert.ok(ranges.length > 1);
+  assert.equal(new Set(app.orders.flatMap((order) => /^Tell\(Download \{ id: (\d+)/.exec(order)?.[1] ?? [])).size, 1);
+});
+
 // ── The browser behind the page ──
 
 app('a browser that has ended comes back with the page', async (app) => {
   await app.js(`history.pushState(null, '', '/channel/5')`);
+  // The app hears of it a moment later.
+  await wait(300);
   const { process: browser } = await app.look();
   process.kill(browser);
   await until('another browser', async () => ![0, browser].includes((await app.look()).process));

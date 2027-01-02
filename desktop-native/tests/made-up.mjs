@@ -66,7 +66,7 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
     if (!good && bad === 3) return t.skip();
     home.pages = {};
     elsewhere.pages = {};
-    home.asked.length = 0;
+    home.asked.length = elsewhere.asked.length = 0;
     // The one before may have failed while it was away.
     await home.listen();
     await forget();

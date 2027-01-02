@@ -9,7 +9,7 @@ cargo build --features stand-in "$@"
 inside=target/Test.app/Contents
 mkdir -p "$inside/MacOS"
 cp "${CARGO_TARGET_DIR:-target}/debug/zekktris-desktop" "$inside/MacOS/zekktris-desktop"
-cp pack/Info.plist "$inside/Info.plist"
+cp pack/mac/Info.plist "$inside/Info.plist"
 plutil -replace CFBundleIdentifier -string test.zekktris.desktop "$inside/Info.plist"
 plutil -replace CFBundleName -string "Zekktris Test" "$inside/Info.plist"
 plutil -remove CFBundleURLTypes "$inside/Info.plist"

@@ -11,7 +11,8 @@ use std::{env, fs, io, path::PathBuf, process, thread};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::window::Window;
-use zekktris_desktop::app::{Do, Event, Window as Seen};
+use zekktris_desktop::app::{Computer, Do, Event, Window as Seen};
+use zekktris_desktop::idle::Sample;
 
 /// Under any other id it would write into what somebody's own Zekktris has stored.
 pub fn only_in_tests() {
@@ -126,15 +127,39 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
     }
     if let Some(to) = text("picture") {
         let to = PathBuf::from(to);
+        #[cfg(not(windows))]
+        let around = match text("of") {
+            Some("tray") => Some(program.the_tray().and_then(system::Tray::drawn)),
+            Some("dock") => Some(system::stand_in::dock_icon(&main.window)),
+            Some("bar") => Some(system::stand_in::bar(servers.filter(|_| said["in"] == "servers").map_or(&main.window, |it| &it.window))),
+            _ => None,
+        };
         let done = move |data: Option<Vec<u8>>| {
             answer(data.ok_or("no picture".to_owned()).and_then(|d| fs::write(to, d).map_err(|e| e.to_string())).map(|()| json!(true)));
         };
+        #[cfg(not(windows))]
+        if let Some(around) = around {
+            return done(around);
+        }
         return match servers {
             Some(servers) if said["in"] == "servers" => servers.page.picture(done),
             _ => main.page.picture(done),
         };
     }
     let paths = |it: &Value| it.as_array().map(|all| all.iter().filter_map(Value::as_str).map(PathBuf::from).collect());
+    #[cfg(not(windows))]
+    if let Some(tray) = program.the_tray() {
+        let is = match (text("choose"), text("can choose")) {
+            (Some(title), _) => Some(json!(tray.choose(title))),
+            (_, Some(title)) => Some(json!(tray.can_choose(title))),
+            _ if said["do"] == "tray" => Some(json!(tray.lines())),
+            _ if said["do"] == "menu bar" => Some(json!(tray.bar())),
+            _ => None,
+        };
+        if let Some(is) = is {
+            return say(json!({ "id": id, "is": is }));
+        }
+    }
     let is = if let Some(title) = text("press") {
         json!(system::stand_in::press(&main.window, title))
     } else if let Some(what) = text("write") {
@@ -151,6 +176,19 @@ pub fn heard(line: &str, program: &mut Program, target: &EventLoopWindowTarget<T
         json!(true)
     } else if let Some(link) = text("link") {
         system::stand_in::link(link);
+        json!(true)
+    } else if let Some(what) = text("computer") {
+        let sample = Some(Sample { untouched: 0, locked: false });
+        let what = match what {
+            "locked" => Computer::Locked,
+            "unlocked" => Computer::Unlocked(sample),
+            "asleep" => Computer::Asleep,
+            _ => Computer::Awake(sample),
+        };
+        program.step(Event::Computer(what), target);
+        json!(true)
+    } else if let Some(key) = text("clicked") {
+        program.step(Event::Clicked(key.to_owned()), target);
         json!(true)
     } else if let Some([width, height]) = said["size"].as_array().map(Vec::as_slice) {
         let which = servers.filter(|_| said["in"] == "servers").map_or(&main.window, |servers| &servers.window);
@@ -199,6 +237,7 @@ fn look(program: &Program) -> Value {
         "visible": window.is_visible(),
         "minimized": window.is_minimized(),
         "maximized": window.is_maximized(),
+        "title": window.title(),
         "at": at.map(|at| [at.x, at.y]),
         "size": [size.width, size.height],
         // None while the screens are asleep.

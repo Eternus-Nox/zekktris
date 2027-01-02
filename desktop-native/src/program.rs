@@ -1,14 +1,15 @@
 //! Carries out what `app.rs` decides: the windows, the pages in them, and the questions to the web.
 
 use crate::engine::{Page, ServerPage, Website};
-use crate::{NAME, system};
+use crate::system::{self, Notes, Tray};
+use crate::NAME;
 use std::{path::PathBuf, thread, time::Duration, time::Instant};
 use tao::dpi::LogicalSize;
 use tao::event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Fullscreen, ProgressBarState, ProgressState, Window, WindowBuilder, WindowId};
-use zekktris_desktop::app::{Do, Event, State, Window as Seen};
+use zekktris_desktop::app::{Computer, Do, Event, State, Window as Seen};
 use zekktris_desktop::bridge::{Moved, ServerAsk};
-use zekktris_desktop::config::{self, Bounds, SMALLEST};
+use zekktris_desktop::config::{self, BUILT_IN_BAR, Bounds, SMALLEST};
 use zekktris_desktop::downloads::Bar;
 use zekktris_desktop::{Ms, server};
 
@@ -31,6 +32,8 @@ pub struct Program {
     tell: EventLoopProxy<Told>,
     devtools: bool,
     began: Instant,
+    tray: Option<Tray>,
+    notes: Option<Notes>,
     main: Option<Main>,
     servers: Option<Servers>,
     /// The window leaves the full screen first.
@@ -52,7 +55,9 @@ pub struct Servers {
 impl Program {
     pub fn new(state: State, folder: PathBuf, tell: EventLoopProxy<Told>, devtools: bool) -> Program {
         let began = Instant::now();
-        Program { state, folder, tell, devtools, began, main: None, servers: None, hides: false, ends: false }
+        Program {
+            state, folder, tell, devtools, began, tray: None, notes: None, main: None, servers: None, hides: false, ends: false,
+        }
     }
 
     fn now(&self) -> Ms {
@@ -60,6 +65,20 @@ impl Program {
     }
 
     pub fn begin(&mut self, target: &Target) {
+        let tell = self.tell.clone();
+        let chosen = move |choice| drop(tell.send_event(Told::App(Event::Chosen(choice))));
+        system::menu_bar(chosen.clone());
+        self.tray = Some(Tray::new(chosen));
+        let tell = self.tell.clone();
+        self.notes = Some(Notes::new(move |key| drop(tell.send_event(Told::App(Event::Clicked(key))))));
+        let tell = self.tell.clone();
+        system::watch_computer(move |what| drop(tell.send_event(Told::App(Event::Computer(what)))));
+        if let Some(is) = system::starts_at_login() {
+            self.step(Event::StartsAtLogin(is), target);
+        }
+        if system::started_at_login() {
+            self.step(Event::StartedAtLogin, target);
+        }
         self.step(Event::Ready(target.available_monitors().map(system::screen).collect()), target);
     }
 
@@ -88,23 +107,21 @@ impl Program {
             self.hides = false;
             window.set_visible(false);
         }
-        let on_screen = window.is_visible() && !window.is_minimized();
+        let shown = window.is_visible() && !window.is_minimized();
+        let in_front = window.is_focused();
         let placed = Seen::Placed { bounds: bounds(window), maximized: window.is_maximized() };
-        self.step(Event::Window(Seen::OnScreen(on_screen)), target);
-        if on_screen && !fills_the_screen {
+        self.step(Event::Window(Seen::Shown(shown)), target);
+        self.step(Event::Window(Seen::InFront(in_front)), target);
+        if shown && !fills_the_screen {
             self.step(Event::Window(placed), target);
         }
-        if self.state.wake_at().is_some_and(|at| at <= self.now()) {
+        if self.state.wake_at() <= self.now() {
             self.step(Event::Time, target);
         }
     }
 
     pub fn flow(&self) -> ControlFlow {
-        match self.state.wake_at() {
-            _ if self.ends => ControlFlow::Exit,
-            Some(at) => ControlFlow::WaitUntil(self.began + Duration::from_millis(at)),
-            None => ControlFlow::Wait,
-        }
+        if self.ends { ControlFlow::Exit } else { ControlFlow::WaitUntil(self.began + Duration::from_millis(self.state.wake_at())) }
     }
 
     fn carry_out(&mut self, order: Do, target: &Target) {
@@ -118,6 +135,7 @@ impl Program {
             Do::Reload => self.page(Page::reload),
             Do::EndPage => self.page(Page::end),
             Do::LookAtDownloads => self.page(Page::look_at_downloads),
+            Do::StillUsed => self.page(Page::still_used),
             Do::Show => self.show(),
             Do::Hide => self.hide(),
             Do::Minimize => self.window(|window| window.set_minimized(true)),
@@ -136,9 +154,23 @@ impl Program {
                 Event::Checked(server::ask(&origin, &system::get).is_ok_and(|answered| answered == origin))
             }),
             Do::Bar(bar) => self.show_bar(bar),
-            Do::Unread(count) => self.window(|window| system::show_unread(window, count)),
-            // Drawn in the theme's colours by the website. The tray and the Dock will show them.
-            Do::Icons(_) => {}
+            Do::Tray(entries) => self.tray(|tray| tray.fill(&entries)),
+            Do::StartAtLogin(on) => self.step(Event::StartsAtLogin(system::start_at_login(on)), target),
+            Do::Title(title) => self.window(|window| window.set_title(&title)),
+            Do::Unread(count) => {
+                self.window(|window| system::show_unread(window, count));
+                self.tray(|tray| tray.show_unread(count));
+            }
+            Do::AskForALook(asks) => self.window(|window| system::ask_for_a_look(window, asks)),
+            Do::Notify(note) => self.notes(|notes| notes.show(&note)),
+            Do::TakeBack(key) => self.notes(|notes| notes.take_back(&key)),
+            Do::Icons(icons) => {
+                self.window(|window| system::show_icons(window, &icons));
+                self.tray(|tray| tray.show_icons(&icons));
+            }
+            Do::Colour(bar) => self.window(|window| system::colour_the_bar(window, bar)),
+            Do::ReadComputer => self.step(Event::Computer(Computer::Is(system::read_computer())), target),
+            Do::StayAwake(stays) => system::stay_awake(stays),
             Do::Save => {
                 if let Err(error) = self.state.settings.save(&self.folder) {
                     eprintln!("the settings couldn't be written: {error}");
@@ -166,6 +198,18 @@ impl Program {
         }
     }
 
+    fn tray(&self, f: impl FnOnce(&Tray)) {
+        if let Some(tray) = &self.tray {
+            f(tray);
+        }
+    }
+
+    fn notes(&self, f: impl FnOnce(&Notes)) {
+        if let Some(notes) = &self.notes {
+            f(notes);
+        }
+    }
+
     fn make(&self, bounds: Bounds, maximized: bool, zoom: f64, target: &Target) -> Main {
         let size = bounds.size;
         let builder = WindowBuilder::new()
@@ -178,7 +222,7 @@ impl Program {
             .with_visible(false)
             .with_focused(false);
         let window = builder.build(target).expect("the system makes a window");
-        system::dress(&window);
+        system::dress(&window, self.state.settings.bar);
         // Only now: the builder would take it for the place of what is inside, and the window would climb a little with
         // every start.
         put(&window, bounds);
@@ -231,7 +275,7 @@ impl Program {
                 .with_focused(false)
                 .build(target)
                 .expect("the system makes a window");
-            system::dress(&window);
+            system::dress(&window, BUILT_IN_BAR);
             #[cfg(feature = "stand-in")]
             crate::stand_in::unseen(&window);
             let tell = self.tell.clone();
@@ -266,6 +310,11 @@ impl Program {
     #[cfg(feature = "stand-in")]
     pub fn parts(&self) -> (Option<&Main>, Option<&Servers>) {
         (self.main.as_ref(), self.servers.as_ref())
+    }
+
+    #[cfg(all(feature = "stand-in", not(windows)))]
+    pub fn the_tray(&self) -> Option<&Tray> {
+        self.tray.as_ref()
     }
 }
 

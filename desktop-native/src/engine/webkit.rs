@@ -6,14 +6,14 @@
 
 use super::Page;
 use crate::system;
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{
-    NSArray, NSData, NSError, NSHTTPURLResponse, NSObject, NSProgressReporting, NSString, NSURL, NSURLErrorDomain,
-    NSURLErrorFailingURLErrorKey, NSURLRequest, NSURLResponse,
+    NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSNumber, NSObject, NSProgressReporting, NSString, NSURL,
+    NSURLErrorDomain, NSURLErrorFailingURLErrorKey, NSURLRequest, NSURLResponse, NSUserDefaults, ns_string,
 };
 use objc2_web_kit::*;
 use std::cell::{Cell, RefCell};
@@ -21,7 +21,7 @@ use std::{fs, io::Read, path::Path, path::PathBuf};
 use tao::window::Window;
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin, WebViewBuilderExtMacos, WebViewExtMacOS};
 use zekktris_desktop::app::{FromPage, Step};
-use zekktris_desktop::bridge::{self, Engine, Moved, Sender, ServerAsk, Word};
+use zekktris_desktop::bridge::{self, Ask, Engine, Moved, Sender, ServerAsk, Word};
 use zekktris_desktop::downloads::{self, File};
 use zekktris_desktop::notice::Why;
 use zekktris_desktop::trust::{self, Place, Right, Way};
@@ -132,9 +132,23 @@ impl Page for Website {
     fn focus(&self) {
         let _ = self.view.focus();
     }
+
+    /// WebKit throws away everything a website stored when nobody clicked there on thirty days on which the app ran.
+    /// Who only reads notifications would have to sign in again.
+    fn still_used(&self) {
+        let Some(address) = NSURL::URLWithString(&NSString::from_str(&self.guard.ivars().server)) else { return };
+        // SAFETY: reads a setting of the view.
+        let stored = unsafe { self.view.webview().configuration().websiteDataStore() };
+        if stored.respondsToSelector(sel!(_logUserInteraction:completionHandler:)) {
+            let done = RcBlock::new(|| {});
+            // SAFETY: WebKit has the method. It takes an address, and a block that gets nothing.
+            let _: () = unsafe { msg_send![&*stored, _logUserInteraction: &*address, completionHandler: &*done] };
+        }
+    }
 }
 
 fn configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> {
+    check_the_spelling();
     // SAFETY: plain settings on objects made here, before any view has them.
     unsafe {
         let config = WKWebViewConfiguration::new(mtm);
@@ -146,6 +160,19 @@ fn configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> {
         stand_in::made_up_devices(&config.preferences());
         config
     }
+}
+
+/// WebKit underlines a wrong word only in an app that asks for it. Then it also puts another word in its place, if the
+/// Mac is set so, and nobody wants that in a chat. Both can be changed in the menu of a text field: WebKit writes that
+/// down, and it counts more than what stands here.
+fn check_the_spelling() {
+    let (yes, no): (&AnyObject, &AnyObject) = (&NSNumber::new_bool(true), &NSNumber::new_bool(false));
+    let wishes = NSDictionary::from_slices(
+        &[ns_string!("WebContinuousSpellCheckingEnabled"), ns_string!("WebAutomaticSpellingCorrectionEnabled")],
+        &[yes, no],
+    );
+    // SAFETY: a yes and a no, where WebKit looks for them. They are only kept for as long as the program runs.
+    unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&wishes) };
 }
 
 /// Messages arrive and a call stays while nobody sees the window. WebKit would stop a hidden page after some seconds.
@@ -459,6 +486,7 @@ impl Guard {
             Way::Save => return WKNavigationActionPolicy::Download,
             Way::Leave => self.tell(FromPage::Leaves(address)),
             Way::Moved => self.tell(FromPage::Moved(address)),
+            Way::Servers => self.tell(FromPage::Asks(Ask::Servers)),
             Way::Nowhere => {}
         }
         WKNavigationActionPolicy::Cancel
@@ -655,7 +683,6 @@ impl ServerPage {
 #[cfg(feature = "stand-in")]
 mod stand_in {
     use super::*;
-    use block2::RcBlock;
     use objc2_app_kit::NSImage;
     use serde_json::{Value, json};
 

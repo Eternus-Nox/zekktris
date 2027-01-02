@@ -93,6 +93,10 @@ export function start(...given) {
   /** A real click and a real key, unlike what a script in the page can make up. */
   app.click = (x = 60, y = 30) => tell({ click: [x, y] });
   app.key = (letter) => tell({ key: letter });
+  /** A click on a notification. The system never shows one in a test. */
+  app.clicked = (key) => tell({ clicked: key });
+  /** What happens to the computer: "locked", "unlocked", "asleep" or "awake". The real one isn't looked at in a test. */
+  app.computer = (what) => tell({ computer: what });
   app.rightClick = (x = 60, y = 30) => tell({ click: [x, y], right: true });
   /** The page gets the room of a real window. Only a corner of it is on the screen. */
   app.size = (width, height, where) => tell({ size: [width, height], in: where });
@@ -100,7 +104,12 @@ export function start(...given) {
   app.files = (files) => tell({ files });
   app.place = (place) => tell({ place });
   app.do = (what) => tell({ do: what });
+  /** An entry of the tray, or else of the menu bar. `false`: there is none, or it is grey. */
+  app.choose = (title) => tell({ choose: title });
+  app.canChoose = (title) => tell({ 'can choose': title });
   app.picture = (to, where) => tell({ picture: to, in: where });
+  /** `what`: "tray", "dock" or "bar". */
+  app.pictureOf = (what, to, where) => tell({ picture: to, of: what, in: where });
   app.saw = (what) => app.orders.some((order) => (what instanceof RegExp ? what.test(order) : order === what));
   app.gone = gone;
   app.end = () => {

@@ -52,6 +52,15 @@ const PATHS = `data:text/javascript,${encodeURIComponent(`
     fs[name] = (path, ...more) => real(typeof path === 'string' ? path.replace(/^\\/(?=[A-Z]:\\/)/, '') : path, ...more);
   }`)}`;
 
+/** A small window that changes its colour ten times a second. Of a screen on which nothing moves no pictures are sent. */
+const MOVES = `
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $window = New-Object Windows.Forms.Form -Property @{ Text = 'Something that moves'; Width = 300; Height = 200; StartPosition = 'Manual'; Left = 700; Top = 480; TopMost = $true }
+  $clock = New-Object Windows.Forms.Timer -Property @{ Interval = 100 }
+  $clock.add_Tick({ $window.BackColor = [Drawing.Color]::FromArgb((Get-Random 256), (Get-Random 256), (Get-Random 256)) })
+  $clock.Start()
+  [Windows.Forms.Application]::Run($window)`;
+
 const programs = [];
 function run(command, given, { at = folder, env = {} } = {}) {
   const program = spawn(command, given, { cwd: at, env: { ...process.env, ...env }, stdio: 'inherit' });
@@ -90,6 +99,7 @@ try {
   await kim.ask('POST', '/users/@me/relationships/friends', { username: 'sam' });
   await sam.ask('POST', '/users/@me/channels', { recipientId: kim.id });
 
+  if (process.platform === 'win32') run('powershell', ['-NoProfile', '-Command', MOVES]);
   const [command, ...given] = process.argv.slice(2);
   const test = run(command, given, {
     at: process.cwd(),

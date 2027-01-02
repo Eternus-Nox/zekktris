@@ -424,6 +424,15 @@ app('a server whose certificate nobody vouches for stays shut', async (app) => {
   assert.equal(stranger.asked, 0, 'it was told nothing');
 }, { first: async () => settings({ serverUrl: (stranger = await unproven()).origin }) });
 
+app('where a server can\'t be reached another one can be chosen', async (app) => {
+  await until('the notice', () => app.js(`/^Can't reach/.test(document.querySelector('h1')?.textContent)`));
+  await app.size(900, 600);
+  if (process.env.ZK_SEEN) await app.picture(`${process.env.ZK_SEEN}/cant-reach.png`);
+  await app.js(`[...document.querySelectorAll('a')].find((a) => a.textContent === 'Choose another server').click()`);
+  await until('the window for it', async () => (await app.look()).servers);
+  await until('the server it uses now', () => app.servers(`document.getElementById('current')?.textContent === '127.0.0.1:1111'`));
+}, { first: () => settings({ serverUrl: 'http://127.0.0.1:1111' }) });
+
 app('"Try now" tries now', async (app) => {
   home.pages['/'] = (_, answer) => answer.writeHead(503).end();
   await app.js('void location.reload()');
@@ -444,6 +453,8 @@ app('a page whose process is gone comes back where it was, but not forever', asy
   await crash(app);
   await at(app, '/channel/5');
   await crash(app);
+  // It stays for some seconds only, and a page that is gone answers nobody.
+  await until('the notice', () => app.saw(/^Notice/));
   await until('the notice', () => app.js(`location.href === 'about:blank' && document.body.innerText`));
   assert.equal(await app.js(`document.querySelector('a').href`), `${home.origin}/`);
 });
@@ -464,7 +475,9 @@ app('a page that hangs is loaded again after a while', async (app) => {
   await app.js('window.stays = 1');
   const since = Date.now();
   await stop(600_000);
-  await until('the end of it', () => app.saw('EndPage'), 60_000);
+  // There the browser notices it only when somebody does something, and it waits for some seconds itself.
+  if (WINDOWS) await app.click();
+  await until('the end of it', () => app.saw('EndPage'), 75_000);
   assert.ok(Date.now() - since >= 45_000, `${Date.now() - since} ms`);
   await at(app, '/');
   assert.equal(await app.js('window.stays'), null);

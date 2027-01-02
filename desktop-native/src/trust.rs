@@ -65,8 +65,14 @@ pub enum Way {
     Leave,
     /// The server itself sends the app to another address.
     Moved,
+    /// To the window in which somebody chooses a server.
+    Servers,
     Nowhere,
 }
+
+/// The app's own page leads there when the server can't be reached. Nothing more can come of it than that window, and
+/// that one the website may open too. On Windows the browser makes `about:blank` of every other `about:` in a link.
+pub const SERVERS: &str = if cfg!(windows) { "zekktris-app:servers" } else { "about:servers" };
 
 /// Decides about everything that wants to open. `save`: the page asks for it as a file. `at_home`: the window shows a
 /// page of the server. Without one nobody can have clicked, so an address elsewhere comes from the server itself.
@@ -79,6 +85,7 @@ pub fn way(address: &str, place: Place, save: bool, server: &str, at_home: bool)
     }
     match place {
         Place::Window if web && home => Way::Open,
+        Place::Window if !at_home && address == SERVERS => Way::Servers,
         Place::Window if !at_home && web => Way::Moved,
         Place::Window if !at_home => Way::Nowhere,
         // The page's own rules say which frames it may have. Here only what could reach the computer is stopped.
@@ -219,6 +226,14 @@ mod tests {
         for strange in ["file:///etc/passwd", "smb://attacker.example/share", "zekktris://channel/1", "mailto:a@b.example", ""] {
             assert_eq!(frame(strange), Way::Nowhere, "{strange}");
         }
+    }
+
+    #[test]
+    fn only_from_the_apps_own_page_a_link_leads_to_another_server() {
+        assert_eq!(way(SERVERS, Place::Window, false, SERVER, false), Way::Servers);
+        assert_eq!(way(SERVERS, Place::Window, false, SERVER, true), Way::Nowhere);
+        assert_eq!(way(SERVERS, Place::NewWindow, false, SERVER, false), Way::Nowhere);
+        assert_eq!(way("about:blank", Place::Window, false, SERVER, false), Way::Nowhere);
     }
 
     #[test]
