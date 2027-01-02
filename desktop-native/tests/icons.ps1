@@ -17,14 +17,14 @@ function Traced { if (Test-Path $trace) { (Get-Content $trace) -join ' '; Remove
 $ICON = '^Zekktris(?! -)'
 function Shown($id) { $w = [IntPtr]::Zero; while (($w = [Hand.User]::FindWindowExW(0, $w, 'Window Class', 0)) -ne 0) { $p = 0; [Hand.User]::GetWindowThreadProcessId($w, [ref]$p) | Out-Null; if ($p -eq $id -and [Hand.User]::IsWindowVisible($w)) { return $true } }; $false }
 
-foreach ($start in 1..5) {
+foreach ($start in 1..4) {
   '{"serverUrl":"http://127.0.0.1:9","windowBounds":{"x":40,"y":40,"width":900,"height":500}}' | Set-Content "$folder\zekktris-desktop.json" -Encoding ascii
   $app = Start-Process $exe -PassThru
   foreach ($time in 1..80) { if (Shown $app.Id) { break }; Start-Sleep -Milliseconds 500 }
   Start-Sleep 3
   "START ${start}: shown $(Shown $app.Id), front $(Front)"
-  foreach ($round in 1..4) {
-    foreach ($button in 'left', 'right') {
+  foreach ($round in 1..5) {
+    foreach ($button in 'left', 'right', 'right') {
       if ($button -eq 'left') {
         [Hand.User]::SetCursorPos(40 + 900 - 23, 40 + 16) | Out-Null
         Press 2, 4
@@ -35,10 +35,12 @@ foreach ($start in 1..5) {
       $where = 'taskbar'
       $part = Look '^Shell_TrayWnd' $ICON
       if (-not $part) {
-        $where = 'behind the arrow'
-        $arrow = Look '^Shell_TrayWnd' 'Hidden Icons|Chevron'
-        if ($arrow) { Point $arrow; Press 2, 4 }
-        Start-Sleep -Milliseconds 900
+        $where = "behind the arrow (still open: $(Flyout))"
+        if ((Flyout) -ne 'True') {
+          $arrow = Look '^Shell_TrayWnd' 'Hidden Icons|Chevron'
+          if ($arrow) { Point $arrow; Press 2, 4 }
+          Start-Sleep -Milliseconds 900
+        }
         $part = Look 'Overflow' $ICON
       }
       if (-not $part) { "START $start ROUND $round ${button}: NO ICON, flyout $(Flyout)"; [Windows.Forms.SendKeys]::SendWait('{ESC}'); continue }
@@ -49,9 +51,9 @@ foreach ($start in 1..5) {
       $then = "$(Rect $part), flyout $(Flyout)"
       if ($button -eq 'left') { Press 2, 4 } else { Press 8, 16 }
       Start-Sleep -Milliseconds 1500
-      if ($button -eq 'left') { $good = (Shown $app.Id) } else { $good = [bool](Look '^#32768' '^Open Zekktris$') }
+      if ($button -eq 'left') { $good = (Shown $app.Id) } else { $menu = Look '^#32768' '^Open Zekktris$'; $good = [bool]$menu; $where += ", menu at $(if ($menu) { Rect $menu })" }
       "START $start ROUND $round ${button}: $(if ($good) { 'GOOD' } else { 'NOTHING' }), $where, $before -> $then, front $(Front), messages $(Traced)"
-      if (-not $good) { & "$PSScriptRoot\screen.ps1" "$env:ZK_SEEN\icons-$start-$round-$button.png" }
+      if (-not $good -or $round -eq 1) { & "$PSScriptRoot\screen.ps1" "$env:ZK_SEEN\icons-$start-$round-$button.png" }
       if ($button -eq 'right') { [Windows.Forms.SendKeys]::SendWait('{ESC}{ESC}'); Start-Sleep -Milliseconds 500 }
       # Back to the window by a second start.
       if (-not (Shown $app.Id)) { Start-Process $exe; Start-Sleep 2 }
