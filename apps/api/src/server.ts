@@ -127,7 +127,7 @@ export function createApp() {
       cors({
         origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
         credentials: true,
-        allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Ended-Session'],
+        allowHeaders: ['Content-Type', 'Authorization', 'X-Request-Id', 'X-Ended-Session', 'X-Zekktris-App'],
         exposeHeaders: ['X-Request-Id'],
       }),
     );

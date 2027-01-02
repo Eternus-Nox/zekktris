@@ -363,6 +363,9 @@ export const sessions = pgTable(
      *  the session. Null until the first rotation. */
     previousRefreshTokenHash: text('previous_refresh_token_hash'),
     userAgent: text('user_agent'),
+    /** What the app calls itself, as of the last renewal: "ios/6.0.18". Null
+     *  from apps that don't say it yet. */
+    app: text('app'),
     /** IPv4 /24 or IPv6 /48 truncated for privacy. */
     ipAddress: text('ip_address'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

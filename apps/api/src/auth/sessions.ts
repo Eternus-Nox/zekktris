@@ -28,6 +28,7 @@ import type { Session } from '@zekktris/db';
 interface CreateSessionInput {
   userId: bigint;
   userAgent: string | null;
+  app?: string | null;
   ipAddress: string | null;
 }
 
@@ -48,6 +49,7 @@ export async function createSession(input: CreateSessionInput): Promise<CreateSe
       userId: input.userId,
       refreshTokenHash: hash,
       userAgent: input.userAgent,
+      app: input.app,
       ipAddress: input.ipAddress,
       expiresAt,
     })
@@ -103,6 +105,8 @@ export async function rotateSession(
    * without it; the /refresh route always passes it.
    */
   replay?: { supersededToken: string; userAgent: string | null; address?: string | null },
+  /** What the app is by now: it may have been updated since it signed in. */
+  app: string | null = null,
 ): Promise<{ refreshToken: string } | null> {
   const { token, hash } = generateRefreshToken();
   const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_SECONDS * 1000);
@@ -127,6 +131,7 @@ export async function rotateSession(
       // Remember the hash we just replaced so a later reuse of that superseded
       // token is detectable as theft (see detectRefreshTokenReuse).
       previousRefreshTokenHash: expectedCurrentHash,
+      ...(app !== null && { app }),
       lastUsedAt: new Date(),
       expiresAt,
     })

@@ -42,7 +42,7 @@ import {
 } from '../auth/cookies';
 import { gateSignup, refundSignupCode } from '../auth/signup';
 import { toSelfUser } from '../lib/dto';
-import { getClientIp, getUserAgent } from '../lib/request';
+import { getApp, getClientIp, getUserAgent } from '../lib/request';
 import {
   requireAuth,
   requireUserId,
@@ -163,6 +163,7 @@ async function signIn(c: Context, user: typeof schema.users.$inferSelect, by: bi
   const { session, refreshToken } = await createSession({
     userId: user.id,
     userAgent: getUserAgent(c),
+    app: getApp(c),
     ipAddress: getClientIp(c),
   });
   // Whoever shuts them out ends all of their sessions, if need be after another
@@ -1011,11 +1012,12 @@ authRouter.post('/refresh', async (c) => {
   // this cookie and to this User-Agent, so if the reply below never reaches the
   // client its retry can be answered with the same token instead of a dead end
   // (see the `concurrent` branch above and auth/refresh-replay.ts).
-  const rotated = await rotateSession(session.id, session.refreshTokenHash, {
-    supersededToken: token,
-    userAgent: getUserAgent(c),
-    address: getClientIp(c),
-  });
+  const rotated = await rotateSession(
+    session.id,
+    session.refreshTokenHash,
+    { supersededToken: token, userAgent: getUserAgent(c), address: getClientIp(c) },
+    getApp(c),
+  );
   if (!rotated) {
     // (b): two tabs of one browser renewed at the same instant, and the other
     // was faster. All tabs share the one cookie, so its new token is ours too.

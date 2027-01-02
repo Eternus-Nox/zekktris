@@ -15,6 +15,7 @@ row! {
     struct Session {
         id: Id,
         user_agent: Option<String>,
+        app: Option<String>,
         ip_address: Option<String>,
         created_at: Millis,
         last_used_at: Millis,
@@ -26,7 +27,7 @@ row! {
 const ALL: Query = Query {
     name: "sessions",
     sql: "
-SELECT id, user_agent, ip_address, created_at, last_used_at, expires_at, id = $2 AS current FROM sessions
+SELECT id, user_agent, app, ip_address, created_at, last_used_at, expires_at, id = $2 AS current FROM sessions
 WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() ORDER BY last_used_at DESC, id DESC",
 };
 

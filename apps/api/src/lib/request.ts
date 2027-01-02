@@ -107,6 +107,17 @@ export function ipRateLimitKey(ip: string | null): string {
     .join(':') + '::/64';
 }
 
+/**
+ * What the app says it is: its name and version, "iphone/6.0.18". (A browser can't
+ * change its User-Agent, and an updated app keeps its session.) Only its own
+ * word, so nothing may be allowed for it. A newer app may say more behind it;
+ * what doesn't begin like this counts as nothing.
+ */
+export function getApp(c: Context): string | null {
+  const said = c.req.header('x-zekktris-app') ?? '';
+  return /^[a-z]{2,16}\/[0-9A-Za-z][ -~]{0,79}$/.test(said) ? said : null;
+}
+
 export function getUserAgent(c: Context): string | null {
   const ua = c.req.header('user-agent');
   if (!ua) return null;
