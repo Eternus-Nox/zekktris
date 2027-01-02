@@ -681,11 +681,6 @@ pub fn learn(word: &str, language: &str) {
 fn change_the_lists_of_words() {
     let Some(folder) = env::var_os("APPDATA").map(|folder| Path::new(&folder).join(r"Microsoft\Spelling")) else { return };
     for language in fs::read_dir(folder).into_iter().flatten().flatten() {
-        if env::var("ZK_LEARN").is_ok_and(|way| way == "write") {
-            let list = language.path().join("default.dic");
-            let _ = fs::read(&list).and_then(|is| fs::write(&list, is));
-            continue;
-        }
         let list = File::options().append(true).open(language.path().join("default.dic"));
         let _ = list.and_then(|list| list.set_modified(SystemTime::now()));
     }

@@ -7,8 +7,6 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { PROGRAM, colourAt, screen, settings, until, wait, written } from './app.mjs';
 import { app, at, crash, home, powershell, question, scratch, server, servers, unproven } from './made-up.mjs';
 
@@ -517,51 +515,4 @@ test('the program says what it is', () => {
   assert.deepEqual([about.FileDescription, about.ProductName, about.CompanyName], ['Zekktris', 'Zekktris', 'Zekktris']);
   assert.deepEqual([about.ProductVersion, about.FileVersion], [version, version]);
   assert.deepEqual([about.FileVersionRaw.Major, about.FileVersionRaw.Minor, about.FileVersionRaw.Build].join('.'), version);
-});
-
-app('for now: a word in the dictionary', async (app) => {
-  const dictionary = '"$env:APPDATA\\Microsoft\\Spelling\\*\\default.dic"';
-  await write(app, 'a wrongg word ');
-  await wrong(app);
-  await app.key('Down');
-  await app.key('Enter');
-  const says = [], began = Date.now();
-  const look = async (what) => {
-    await wait(2_000);
-    const offers = await offered(app, 120, 62);
-    await app.key('Esc');
-    says.push(`${what} ${/spellcheck/.test(offers) ? 'WRONG' : 'right'}`);
-  };
-  const type = async (text) => {
-    await app.js(`document.querySelector('textarea').setSelectionRange(999, 999)`);
-    for (const key of text) await app.key(key);
-  };
-  try {
-    await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));
-    says.push(`in the file after ${Date.now() - began} ms`);
-    await look('at once');
-    await type('so ');
-    await look('typed on');
-    await type('and on ');
-    await look('and on');
-    await write(app, 'i wrongg you ');
-    await look('a new field');
-    await write(app, 'a wrongg man ');
-    await look('another one');
-    powershell(`foreach ($one in Get-Item ${dictionary}) { [IO.File]::WriteAllBytes($one.FullName, [IO.File]::ReadAllBytes($one.FullName)) }; exit 0`);
-    await write(app, 'i wrongg him ');
-    await look('the file written again');
-    execFileSync('powershell', ['-NoProfile', '-Sta', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('dictionary.ps1', import.meta.url)), 'add', 'wrongg']);
-    await write(app, 'i wrongg her ');
-    await look('the same word again');
-    await write(app, 'i wrongg you ');
-    await look('the first field again');
-  } finally {
-    says.push(`lines with it: ${powershell(`(Get-Content ${dictionary}) -eq 'wrongg' | Measure-Object | ForEach-Object Count`)}`);
-    await until('the word is out again', () => {
-      powershell(`foreach ($one in Get-Item ${dictionary}) { (Get-Content $one) -ne 'wrongg' | Set-Content $one -Encoding Unicode }`);
-      return !powershell(`Get-Content ${dictionary}`).includes('wrongg');
-    });
-    console.log(`LEARN ${process.env.ZK_LEARN}: ${says.join(', ')}`);
-  }
 });

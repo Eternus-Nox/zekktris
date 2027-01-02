@@ -167,6 +167,14 @@ async function icon() {
   await wait(500);
   return 'Overflow';
 }
+/** Opens its menu. Windows moves a new icon to another place after a while, and then the click meets its neighbour. */
+async function openMenu() {
+  for (let time = 1; ; time++) {
+    const is = await hand('click', await icon(), ICON, 'right');
+    if (time === 3 || (await there(MENU, '^Open Zekktris$'))) return is;
+    keys('{ESC}{ESC}');
+  }
+}
 
 app('the icon beside the clock leads back to the window, and its menu ends the app', async (app) => {
   await app.js(`document.title = '(3) At home'`);
@@ -183,7 +191,7 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.match(await hand('click', place, ICON), /3 unread/);
   await until('the window is back', () => inFront(app));
 
-  const [x, , wide] = at(await hand('click', await icon(), ICON, 'right'));
+  const [x, , wide] = at(await openMenu());
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
   const menu = await hand('list', MENU);
@@ -215,8 +223,7 @@ app('the button in the taskbar opens the window too', async (app) => {
 app('the log opens in the editor of Windows', async (app) => {
   // A window that comes to the front closes the menu of another one.
   await until('it is in front', () => inFront(app));
-  await wait(500);
-  await hand('click', await icon(), ICON, 'right');
+  await openMenu();
   await hand('click', MENU, '^Change server');
   await hand('click', OWN, '^Open the log$');
   await hand('find', '^Notepad', 'log');

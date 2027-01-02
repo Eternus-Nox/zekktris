@@ -285,19 +285,7 @@ step('so does a click in the list of notifications', async () => {
   await until('it is back', inFront);
 });
 
-step('when the app was quit in the meantime, that click starts it', async () => {
-  const next = opened();
-  next.catch(() => {});
-  await clickInTheList(async () => {
-    await hand('leave');
-    await until('it has ended', () => !known().runs.length);
-  });
-  signedIn(await next, OURS);
-  await until('it is in front', inFront);
-  await wait(1_000);
-  screen('started by a click on a notification');
-});
-
+// Windows moves a new icon to another place after a while. By now it has found its own.
 step('the menu beside the clock', async () => {
   const entries = ['Open Zekktris', 'Reload', 'Change server… (zekktris.com)', 'Start on login', 'Close to tray On', 'Quit'];
   try {
@@ -314,11 +302,24 @@ step('the menu beside the clock', async () => {
   }
 });
 
+step('a click in that list starts the app when it was quit in the meantime', async () => {
+  const next = opened();
+  next.catch(() => {});
+  await clickInTheList(async () => {
+    await hand('leave');
+    await until('it has ended', () => !known().runs.length);
+  });
+  signedIn(await next, OURS);
+  await until('it is in front', inFront);
+  await wait(1_000);
+  screen('started by a click on a notification');
+});
+
 step('where everything is shown larger, the window is as large as ever, at each start', async () => {
   const sizes = [];
   const where = () => JSON.parse(readFileSync(`${DATA}\\zekktris-desktop.json`, 'utf8')).windowBounds;
   const before = where();
-  // The step before this one has made everything larger and smaller while the window was open.
+  // By now everything was made larger and smaller once while the window was open.
   assert.deepEqual(before, { x: 40, y: 40, width: 1000, height: 600 });
   try {
     await hand('scale', 2);
