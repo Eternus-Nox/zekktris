@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PROGRAM, forget, settings, start, until, wait } from './app.mjs';
+import { PROGRAM, forget, hand as finger, settings, start, until, wait } from './app.mjs';
 import { home } from './made-up.mjs';
 
 const SEEN = `${process.env.ZK_SEEN}\\fingers`;
@@ -14,8 +14,12 @@ const PLACE = { x: 60, y: 40, width: 1280, height: 800 };
 powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2');
 const picture = (name, [x, y, width, height] = [40, 20, 1320, 840]) =>
   powershell(`Add-Type -AssemblyName System.Drawing
+    Add-Type -Namespace Screen -Name Dots -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window); [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr to, int x, int y, int width, int height, IntPtr from, int left, int top, uint how);'
     $one = New-Object Drawing.Bitmap ${width}, ${height}
-    [Drawing.Graphics]::FromImage($one).CopyFromScreen(${x}, ${y}, 0, 0, $one.Size, [Drawing.CopyPixelOperation](0x00CC0020 -bor 0x40000000))
+    $pen = [Drawing.Graphics]::FromImage($one)
+    $to = $pen.GetHdc()
+    [Screen.Dots]::BitBlt($to, 0, 0, ${width}, ${height}, [Screen.Dots]::GetDC([IntPtr]::Zero), ${x}, ${y}, 0x40CC0020) | Out-Null
+    $pen.ReleaseHdc($to); $pen.Dispose()
     $one.Save('${SEEN}\\${name}.png')`);
 
 // ── A hand that stays ──
@@ -30,7 +34,7 @@ const [CTRL, SHIFT, ALT] = [0x11, 0x10, 0x12];
 const NAMES = {
   Ctrl: CTRL, Shift: SHIFT, Alt: ALT, Esc: 0x1b, Tab: 9, Enter: 13, Space: 32, Backspace: 8, Left: 0x25, Up: 0x26, Right: 0x27, Down: 0x28,
   Home: 0x24, End: 0x23, PageUp: 0x21, PageDown: 0x22, Delete: 0x2e, Insert: 0x2d, Menu: 0x5d, Plus: 0xbb, Minus: 0xbd, NumPlus: 0x6b, NumMinus: 0x6d, Num0: 0x60,
-  Back: 0xa6, Forward: 0xa7, Refresh: 0xa8, Stop: 0xa9, Search: 0xaa, Favourites: 0xab, Home2: 0xac, Mail: 0xb4, Period: 0xbe, Comma: 0xbc,
+  Back: 0xa6, Forward: 0xa7, Refresh: 0xa8, Stop: 0xa9, Search: 0xaa, Favourites: 0xab, Home2: 0xac, Quiet: 0xad, Quieter: 0xae, Louder: 0xaf, Next: 0xb0, Play: 0xb3, Mail: 0xb4, Music: 0xb5, Explorer: 0xb6, Calculator: 0xb7, Period: 0xbe, Comma: 0xbc,
 };
 const key = (name) => NAMES[name] ?? (/^F\d+$/.test(name) ? 0x6f + Number(name.slice(1)) : name.charCodeAt(0));
 const press = (keys) => hand('keys', ...keys.split('+').map(key));
@@ -107,7 +111,7 @@ const X = (x) => PLACE.x + x, Y = (y) => PLACE.y + y;
 
 /** One thing somebody does, and what comes of it. */
 const KEYS = [
-  'Alt+Left', 'Alt+Right', 'Alt+Home', 'Backspace', 'Back', 'Forward', 'Refresh', 'Stop', 'Search', 'Favourites', 'Home2',
+  'Alt+Left', 'Alt+Right', 'Alt+Home', 'Backspace', 'Back', 'Forward', 'Refresh', 'Stop', 'Search', 'Favourites', 'Home2', 'Mail', 'Music', 'Explorer', 'Calculator', 'Louder', 'Quieter', 'Quiet', 'Play', 'Next',
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12', 'Shift+F5', 'Ctrl+F5', 'Shift+F10', 'Menu', 'Shift+Esc', 'Esc', 'Alt', 'Alt+F', 'Alt+D', 'Alt+E',
   'Ctrl+A', 'Ctrl+B', 'Ctrl+D', 'Ctrl+E', 'Ctrl+F', 'Ctrl+G', 'Ctrl+H', 'Ctrl+I', 'Ctrl+J', 'Ctrl+K', 'Ctrl+L', 'Ctrl+M', 'Ctrl+N', 'Ctrl+O', 'Ctrl+P', 'Ctrl+Q', 'Ctrl+R', 'Ctrl+S', 'Ctrl+T', 'Ctrl+U', 'Ctrl+W', 'Ctrl+Y', 'Ctrl+Z',
   'Ctrl+1', 'Ctrl+9', 'Ctrl+0', 'Ctrl+Plus', 'Ctrl+Minus', 'Ctrl+Shift+Plus', 'Ctrl+NumPlus', 'Ctrl+NumMinus', 'Ctrl+Num0', 'Ctrl+Tab', 'Ctrl+Shift+Tab', 'Ctrl+F4', 'Ctrl+Space', 'Ctrl+Enter', 'Ctrl+Period', 'Ctrl+Comma',
@@ -207,6 +211,48 @@ async function everything(make) {
   await app.end();
   return found;
 }
+
+test('a click on a notification', { timeout: 150_000 }, async () => {
+  const key = 'HKCU:\\Software\\Classes\\AppUserModelId\\com.zekktris.desktop';
+  powershell(`New-Item -Force '${key}' | Out-Null; Set-ItemProperty '${key}' DisplayName Zekktris`);
+  const NOTE = 'notification', MAP = ['Character Map$', '^Character Map$'];
+  const app = await old({ serverUrl: home.origin, windowBounds: PLACE });
+  await until('the page', () => app.js(`document.readyState === 'complete' && !!document.querySelector('h1')`), 30_000);
+  const other = spawn('charmap.exe');
+  const place = async () => (await finger('find', ...MAP)).match(/at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
+  let [x, y, width] = await until('the other window', place);
+  await finger('pull', x + width / 2, y + 12, 900, 300);
+  if (await finger('find', 'Shell_TrayWnd', 'Do not disturb on').catch(() => '')) {
+    await finger('click', 'Shell_TrayWnd', '^Notifications');
+    await finger('click', 'Experience Host', '^Do Not Disturb$');
+    await wait(700);
+    await press('Esc');
+  }
+  for (const how of ['behind', 'hidden']) {
+    try {
+      if (how === 'hidden') {
+        await finger('press', PLACE.x + 300, PLACE.y + 600);
+        await press('Ctrl+W');
+        await wait(600);
+      }
+      [x, y, width] = await place();
+      await finger('press', x + width / 2, y + 12);
+      await wait(300);
+      const before = await finger('front');
+      await app.js(`void (() => { const note = new Notification('Sam ${how}', { body: 'hello', silent: true }); note.onclick = () => { window.focus(); note.close(); }; })()`);
+      await finger('find', NOTE, `^Sam ${how}$`);
+      await wait(900);
+      await finger('click', NOTE, `^Sam ${how}$`);
+      await wait(2_500);
+      const now = await finger('front');
+      console.log(`THE ELECTRON APP ${how}: before ${before}, now ${now}, its own ${powershell('(Get-Process Zekktris).Id')}\n${(await windows()).join('\n')}`);
+    } catch (error) { console.log(`THE ELECTRON APP ${how}: ${error.message}`); }
+    picture(`note-${how}`, [0, 0, 1920, 1080]);
+    await wait(3_000);
+  }
+  other.kill();
+  await app.end();
+});
 
 test('keys and buttons', { timeout: 900_000 }, async () => {
   const both = {};

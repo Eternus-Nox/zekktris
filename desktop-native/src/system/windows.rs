@@ -49,8 +49,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_REJECT_REMOTE_CLIENTS,
     PeekNamedPipe,
 };
-use windows::Win32::UI::Controls::*;
+use windows::Win32::System::SystemServices::APPCOMMAND_ID;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_MOUSE, IsWindowEnabled, SendInput, SetFocus, VK_LBUTTON, VK_RBUTTON,
 };
@@ -339,6 +340,12 @@ pub fn leave_out(window: &Window, is: bool) {
     }
 }
 
+/// Windows does what somebody wants from it with a key of its own.
+pub fn pass_on(window: HWND, command: APPCOMMAND_ID) {
+    // SAFETY: what Windows does by itself for a window that doesn't know this key.
+    unsafe { DefWindowProcW(window, WM_APPCOMMAND, WPARAM(window.0 as usize), LPARAM((command.0 << 16) as isize)) };
+}
+
 /// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows
 /// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
@@ -357,7 +364,37 @@ pub fn come_forward(window: &Window) {
         let first = SetForegroundWindow(wanted).as_bool();
         let clicked = notes::was_clicked();
         zekktris_desktop::log::add(&format!("FRONT {way}: before {before}, plain {first}, clicked {clicked}, now {}", who()));
-        if !clicked {
+        if way == "later" {
+            let wanted = wanted.0 as usize;
+            thread::spawn(move || {
+                let wanted = HWND(wanted as *mut _);
+                let mut last = String::new();
+                for n in 0..40 {
+                    thread::sleep(Duration::from_millis(100));
+                    let mut name = [0; 80];
+                    let long = GetClassNameW(GetForegroundWindow(), &mut name);
+                    let is = String::from_utf16_lossy(&name[..long as usize]);
+                    if is != last {
+                        zekktris_desktop::log::add(&format!("FRONT later {n}: {is}"));
+                    }
+                    last = is;
+                    let done = SetForegroundWindow(wanted).as_bool();
+                    if GetForegroundWindow() == wanted {
+                        zekktris_desktop::log::add(&format!("FRONT later {n}: done {done}"));
+                        return;
+                    }
+                }
+            });
+            return;
+        }
+        if way == "above" {
+            let flags = SWP_NOMOVE | SWP_NOSIZE;
+            let is = [HWND_TOPMOST, HWND_NOTOPMOST].map(|place| SetWindowPos(wanted, Some(place), 0, 0, 0, 0, flags).is_ok());
+            let again = SetForegroundWindow(wanted).as_bool();
+            zekktris_desktop::log::add(&format!("FRONT above {is:?}, {again}, now {}", who()));
+            return;
+        }
+        if !clicked || matches!(way.as_str(), "activator" | "protocol") {
             return;
         }
         let mouse = INPUT { r#type: INPUT_MOUSE, ..Default::default() };

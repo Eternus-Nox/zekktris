@@ -18,6 +18,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_STATE, HWND};
 use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES};
+use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_HOME, APPCOMMAND_BROWSER_SEARCH, APPCOMMAND_ID};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, FindWindowExW};
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
@@ -766,10 +767,16 @@ impl Guard {
                 value(|it| what.KeyEventKind(it))?,
                 value(|it| what.VirtualKey(it))?,
                 value(|it| what.PhysicalKeyStatus(it))?,
-                [VK_CONTROL, VK_MENU].map(|key| GetKeyState(key.0.into()) < 0),
+                [VK_CONTROL, VK_MENU, VK_SHIFT].map(|key| GetKeyState(key.0.into()) < 0),
             )
         };
-        let Some(key) = meant(VIRTUAL_KEY(key as u16), held, self.at_home.get()) else { return Ok(()) };
+        let key = VIRTUAL_KEY(key as u16);
+        if let Some(command) = for_windows(key)
+            && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+        {
+            system::pass_on(self.window, command);
+        }
+        let Some(key) = meant(key, held, self.at_home.get()) else { return Ok(()) };
         // SAFETY: the answer, given once.
         unsafe { what.SetHandled(true)? };
         let steps = matches!(key, Key::Larger | Key::Smaller);
@@ -1059,18 +1066,30 @@ fn called(offer: Offer, names: &[String]) -> &str {
     }
 }
 
-/// What somebody wants who presses this key. `held`: Ctrl and Alt. Both together write letters on many keyboards.
-/// `at_home`: the website is there. It gets F5 like any other key, as in the Electron app: that would end a call.
-fn meant(key: VIRTUAL_KEY, held: [bool; 2], at_home: bool) -> Option<Key> {
+/// Keys that some keyboards have: Windows opens its search or the browser. WebView2 takes them for a browser's own and drops
+/// them.
+fn for_windows(key: VIRTUAL_KEY) -> Option<APPCOMMAND_ID> {
+    match key {
+        VK_BROWSER_SEARCH => Some(APPCOMMAND_BROWSER_SEARCH),
+        VK_BROWSER_HOME => Some(APPCOMMAND_BROWSER_HOME),
+        _ => None,
+    }
+}
+
+/// What somebody wants who presses this key, as in the Electron app. Whatever isn't here belongs to the website. `held`:
+/// Ctrl, Alt and Shift. The first two together write letters on many keyboards. `at_home`: the website is there. It gets F5
+/// like any other key, because a reload would end a call.
+fn meant(key: VIRTUAL_KEY, held: [bool; 3], at_home: bool) -> Option<Key> {
     Some(match (key, held) {
-        (VK_F5, [false, false]) if !at_home => Key::Reload,
-        (VK_R, [true, false]) => Key::Reload,
-        (VK_F11, [false, false]) => Key::FullScreen,
-        (VK_W, [true, false]) => Key::Close,
-        (VK_M, [true, false]) => Key::Minimize,
-        (VK_OEM_PLUS | VK_ADD, [true, false]) => Key::Larger,
-        (VK_OEM_MINUS | VK_SUBTRACT, [true, false]) => Key::Smaller,
-        (VK_0 | VK_NUMPAD0, [true, false]) => Key::Normal,
+        (VK_F5, [false, false, false]) if !at_home => Key::Reload,
+        (VK_R, [true, false, _]) => Key::Reload,
+        (VK_F11, [false, false, false]) => Key::FullScreen,
+        (VK_W, [true, false, false]) => Key::Close,
+        (VK_M, [true, false, false]) => Key::Minimize,
+        // Many keyboards have the plus above another sign.
+        (VK_OEM_PLUS | VK_ADD, [true, false, _]) => Key::Larger,
+        (VK_OEM_MINUS | VK_SUBTRACT, [true, false, false]) => Key::Smaller,
+        (VK_0 | VK_NUMPAD0, [true, false, false]) => Key::Normal,
         _ => return None,
     })
 }
@@ -1304,25 +1323,31 @@ mod tests {
 
     #[test]
     fn keys_mean_something_only_as_they_are_known() {
+        let (alone, ctrl, both) = ([false; 3], [true, false, false], [true, false, true]);
         for (key, held, is) in [
-            (VK_R, [true, false], Some(Key::Reload)),
-            (VK_F11, [false, false], Some(Key::FullScreen)),
-            (VK_W, [true, false], Some(Key::Close)),
-            (VK_M, [true, false], Some(Key::Minimize)),
-            (VK_ADD, [true, false], Some(Key::Larger)),
-            (VK_OEM_MINUS, [true, false], Some(Key::Smaller)),
-            (VK_NUMPAD0, [true, false], Some(Key::Normal)),
+            (VK_R, ctrl, Some(Key::Reload)),
+            (VK_R, both, Some(Key::Reload)),
+            (VK_F11, alone, Some(Key::FullScreen)),
+            (VK_W, ctrl, Some(Key::Close)),
+            (VK_M, ctrl, Some(Key::Minimize)),
+            (VK_ADD, ctrl, Some(Key::Larger)),
+            (VK_OEM_PLUS, both, Some(Key::Larger)),
+            (VK_OEM_MINUS, ctrl, Some(Key::Smaller)),
+            (VK_NUMPAD0, ctrl, Some(Key::Normal)),
             // Somebody writes.
-            (VK_R, [false, false], None),
-            (VK_0, [false, false], None),
+            (VK_R, alone, None),
+            (VK_0, alone, None),
             // Ctrl and Alt together are the key for the third letter on a German keyboard.
-            (VK_OEM_MINUS, [true, true], None),
-            (VK_K, [true, false], None),
-            (VK_F5, [false, false], None),
+            (VK_OEM_MINUS, [true, true, false], None),
+            // These are the website's.
+            (VK_K, ctrl, None),
+            (VK_M, both, None),
+            (VK_W, both, None),
+            (VK_F5, alone, None),
         ] {
             assert_eq!(meant(key, held, true), is, "{key:?} {held:?}");
         }
         // Where the website isn't there, somebody asks for it with the key of every browser.
-        assert_eq!(meant(VK_F5, [false, false], false), Some(Key::Reload));
+        assert_eq!(meant(VK_F5, alone, false), Some(Key::Reload));
     }
 }

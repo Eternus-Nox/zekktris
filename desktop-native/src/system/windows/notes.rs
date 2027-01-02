@@ -60,6 +60,7 @@ impl Notes {
 
 fn carry_out(orders: &mpsc::Receiver<Order>, clicked: &Clicked) {
     introduce();
+    trial::begin(clicked);
     let id = HSTRING::from(id());
     // What is left from before means nothing to the page that is about to open.
     let _ = ToastNotificationManager::History().and_then(|history| history.ClearWithId(&id));
@@ -115,6 +116,7 @@ fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotificatio
     toast.SetGroup(&GROUP.into())?;
     let (key, clicked) = (note.key.clone(), clicked.clone());
     toast.Activated(&TypedEventHandler::new(move |_, _| {
+        log::add("FRONT the event");
         CLICKED.store(true, Ordering::SeqCst);
         clicked(key.clone());
         Ok(())
@@ -146,8 +148,9 @@ fn described(note: &Note, picture: &Path) -> String {
         ("", "")
     };
     format!(
-        "<toast{kind}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text>\
-         <image placement=\"appLogoOverride\" src=\"{picture}\"/></binding></visual>{button}<audio silent=\"true\"/></toast>"
+        "<toast{kind}{}><visual><binding template=\"ToastGeneric\"><text>{title}</text><text>{body}</text>\
+         <image placement=\"appLogoOverride\" src=\"{picture}\"/></binding></visual>{button}<audio silent=\"true\"/></toast>",
+        trial::more(&note.key)
     )
 }
 
@@ -166,6 +169,71 @@ fn in_xml(text: &str) -> String {
         }
     }
     all
+}
+
+mod trial {
+    use super::*;
+    use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Notifications::*;
+    use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
+
+    const CLASS: GUID = GUID::from_u128(0xd63f48e9_99a1_5965_a537_1ae86af121cd);
+
+    fn way() -> String {
+        std::env::var("ZK_WAY").unwrap_or_default()
+    }
+
+    pub fn more(key: &str) -> String {
+        match way().as_str() {
+            "activator" => format!(" launch=\"{}\"", in_xml(key)),
+            "protocol" => " activationType=\"protocol\" launch=\"zekktris://channel/5\"".into(),
+            _ => String::new(),
+        }
+    }
+
+    #[implement(INotificationActivationCallback)]
+    struct Heard(Clicked);
+
+    impl INotificationActivationCallback_Impl for Heard_Impl {
+        fn Activate(&self, _: &PCWSTR, key: &PCWSTR, _: *const NOTIFICATION_USER_INPUT_DATA, _: u32) -> Result<()> {
+            let key = unsafe { key.to_string() }.unwrap_or_default();
+            log::add("FRONT the activator");
+            CLICKED.store(true, Ordering::SeqCst);
+            (self.0)(key);
+            Ok(())
+        }
+    }
+
+    #[implement(IClassFactory)]
+    struct Factory(Clicked);
+
+    impl IClassFactory_Impl for Factory_Impl {
+        fn CreateInstance(&self, outer: Ref<IUnknown>, kind: *const GUID, to: *mut *mut core::ffi::c_void) -> Result<()> {
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            let it: INotificationActivationCallback = Heard(self.0.clone()).into();
+            unsafe { it.query(kind, to).ok() }
+        }
+
+        fn LockServer(&self, _: BOOL) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub fn begin(clicked: &Clicked) {
+        let key = format!(r"Software\Classes\AppUserModelId\{}", id());
+        if way() != "activator" {
+            return;
+        }
+        registry::write(&key, "CustomActivator", &format!("{{{CLASS:?}}}"));
+        let factory: IClassFactory = Factory(clicked.clone()).into();
+        let (began, is) = unsafe {
+            (CoInitializeEx(None, COINIT_MULTITHREADED), CoRegisterClassObject(&CLASS, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE))
+        };
+        log::add(&format!("FRONT activator {{{CLASS:?}}}: {began:?} {is:?}"));
+    }
 }
 
 #[cfg(test)]

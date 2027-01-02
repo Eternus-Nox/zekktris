@@ -67,7 +67,9 @@ jobs:
             ~\.cargo\registry
             desktop-native\target
           key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+          restore-keys: |
+            desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+            desktop-windows-${{ env.RUST }}-
 
       - name: Tests without a window
         run: cargo test --locked
@@ -83,22 +85,22 @@ jobs:
       - name: Try the window against a made-up server
         if: always()
         timeout-minutes: 15
-        run: node --test --test-reporter=spec tests/window.mjs
+        run: node --test --test-force-exit --test-reporter=spec tests/window.mjs
 
       - name: Try what only Windows has
         if: always()
         timeout-minutes: 8
-        run: node --test --test-reporter=spec tests/windows.mjs
+        run: node --test --test-force-exit --test-reporter=spec tests/windows.mjs
 
       - name: Try the bar at the top of the window
         if: always()
         timeout-minutes: 8
-        run: node --test --test-reporter=spec tests/bar.mjs
+        run: node --test --test-force-exit --test-reporter=spec tests/bar.mjs
 
       - name: Try what is around the window
         if: always()
         timeout-minutes: 6
-        run: node --test --test-reporter=spec tests/around.mjs
+        run: node --test --test-force-exit --test-reporter=spec tests/around.mjs
 
       - name: Build the app as people get it
         if: always()
@@ -128,17 +130,11 @@ jobs:
           $lacks = $asks -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt|webview2)'
           if ($lacks) { throw "a fresh Windows has no $lacks" }
 
-      # For now.
-      - name: Which way brings the window to the front
-        if: always()
-        timeout-minutes: 8
-        run: node --test --test-reporter=spec tests/front.mjs
-
       # It locks the computer in the end, so nothing that needs the screen can come after it.
       - name: Try the app as people get it
         if: always()
         timeout-minutes: 10
-        run: node --test --test-reporter=spec tests/built.mjs
+        run: node --test --test-force-exit --test-reporter=spec tests/built.mjs
 
       - name: Keep what was seen
         if: always()
@@ -176,7 +172,9 @@ jobs:
             ~\.cargo\registry
             desktop-native\target
           key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+          restore-keys: |
+            desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+            desktop-windows-${{ env.RUST }}-
 
       - name: Build the app for the tests
         working-directory: desktop-native
@@ -211,7 +209,7 @@ jobs:
           ZK_ONE_BY_ONE: 1
         run: |
           (New-Object -ComObject Shell.Application).MinimizeAll()
-          node tests/whole.mjs node --test --test-reporter=spec tests/call.mjs
+          node tests/whole.mjs node --test --test-force-exit --test-reporter=spec tests/call.mjs
 
       - name: Keep what was seen
         if: always()
@@ -221,16 +219,15 @@ jobs:
           path: seen
           retention-days: 7
 
-  # For now: what the browser waits for when the first page comes late.
-  slow:
-    name: Slow starts (${{ matrix.way }}, ${{ matrix.system }})
+  # For now: which way brings the window to the front after a click on a notification.
+  front:
+    name: After a click on a notification (${{ matrix.system }})
     strategy:
       fail-fast: false
       matrix:
-        way: [new, used, direct]
-        system: [windows-2025, windows-2022]
+        system: [windows-2022, windows-2025]
     runs-on: ${{ matrix.system }}
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       RUST: 1.100.1
       ZK_SEEN: ${{ github.workspace }}\seen
@@ -252,23 +249,23 @@ jobs:
             ~\.cargo\registry
             desktop-native\target
           key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+          restore-keys: |
+            desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+            desktop-windows-${{ env.RUST }}-
 
-      - name: Start the app again and again
+      - name: Try each way
         working-directory: desktop-native
-        env:
-          ZK_WAY: ${{ matrix.way }}
-          ZK_MINUTES: 13
         run: |
-          cargo build --locked --features stand-in
+          cargo build --release --locked
+          New-Item -ItemType Directory -Force $env:ZK_SEEN | Out-Null
           (New-Object -ComObject Shell.Application).MinimizeAll()
-          node tests/slow.mjs
+          node --test --test-force-exit --test-reporter=spec tests/front.mjs
 
       - name: Keep what was seen
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: slow-${{ matrix.way }}-${{ matrix.system }}
+          name: front-${{ matrix.system }}
           path: seen
           retention-days: 7
 
@@ -302,7 +299,9 @@ jobs:
             ~\.cargo\registry
             desktop-native\target
           key: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-${{ github.sha }}
-          restore-keys: desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+          restore-keys: |
+            desktop-windows-${{ env.RUST }}-${{ hashFiles('desktop-native/Cargo.lock') }}-
+            desktop-windows-${{ env.RUST }}-
 
       - name: Build the app for the tests
         working-directory: desktop-native
@@ -339,7 +338,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:ZK_SEEN | Out-Null
           (New-Object -ComObject Shell.Application).MinimizeAll()
-          node --test --test-reporter=spec tests/fingers.mjs
+          node --test --test-force-exit --test-reporter=spec tests/fingers.mjs
 
       - name: Keep what was seen
         if: always()

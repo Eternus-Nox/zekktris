@@ -85,6 +85,13 @@ app('a video fills the screen, and Esc gives it back', async (app) => {
 });
 
 app('Ctrl+M puts the window away, and Ctrl+W hides it', async (app) => {
+  await app.js(`void (window.keys = [], addEventListener('keydown', (e) => e.key.length > 1 || keys.push(e.key)))`);
+  for (const letter of 'MW') {
+    await app.key(`Ctrl+Shift+${letter}`);
+    await until(`the page hears ${letter}`, async () => (await app.js('keys.at(-1)')) === letter);
+  }
+  const { minimized, visible } = await app.look();
+  assert.deepEqual([minimized, visible], [false, true], 'with Shift they are the page\'s');
   await app.key('Ctrl+M');
   await until('a small one', async () => (await app.look()).minimized);
   await app.do('reopen');
@@ -182,8 +189,7 @@ async function write(app, text) {
 /** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
 const wrong = (app) => until('a menu with better words', async () => {
   await wait(1_000);
-  const offers = await offered(app, 120, 62);
-  if (/^spellcheck/.test(offers)) return offers;
+  if (/^spellcheck/.test(await offered(app, 120, 62))) return true;
   await app.key('Esc');
 });
 
@@ -200,9 +206,9 @@ app('a word that somebody puts into the dictionary is right from then on', async
   // In the folder of a language, or in one for all of them.
   const dictionary = '"$env:APPDATA\\Microsoft\\Spelling\\*\\default.dic"';
   await write(app, 'a wrongg word ');
-  // Behind the better words. An older Windows has more of them.
-  const offers = await wrong(app);
-  for (const _ of offers.match(/spellcheck/g)) await app.key('Down');
+  await wrong(app);
+  // Behind the only better word.
+  await app.key('Down');
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content ${dictionary}`).includes('wrongg'));

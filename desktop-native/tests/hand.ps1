@@ -7,6 +7,8 @@
 #   powershell -File tests/hand.ps1 press <x> <y> [right]          clicks at this place on the screen. "twice": a double click
 #   powershell -File tests/hand.ps1 pull <x> <y> <x> <y>           holds the button there, and lets go of it at the other place
 #   powershell -File tests/hand.ps1 again <x> <y> <times>          clicks there and presses Esc after a while, again and again
+#   powershell -File tests/hand.ps1 sweep <window> <name>          moves the mouse over everything with this name
+#   powershell -File tests/hand.ps1 leave                          ends the app in peace
 #   powershell -File tests/hand.ps1 front                          prints the number of the program that is used right now
 #   powershell -File tests/hand.ps1 scale <step>                   makes everything larger, step by step. 0: as it was
 #   powershell -File tests/hand.ps1 contrast [off]                 sets Windows to strong contrasts
@@ -144,9 +146,11 @@ switch ($What) {
       Start-Sleep -Milliseconds 500
     }
   }
-  # The same as in the settings of the screen. Microsoft has no name for this number, but uses it there.
-  # As its installer does it. Who is ended in this way takes the icon beside the clock away.
+  # A program that was stopped by force leaves its icon beside the clock until the mouse comes by.
+  'sweep' { Parts | ForEach-Object { try { if ($_.Current.Name -cmatch $Name) { Point $_ } } catch { } } }
+  # The installer does it in the same way. A program that ends like this takes its icon along.
   'leave' { [Hand.User]::SendMessageW([Hand.User]::FindWindowExW(0, 0, 'ZekktrisTray', 0), 0x10, 0, 0) | Out-Null }
+  # The same as in the settings of the screen. Microsoft has no name for this number, but uses it there.
   'scale' { [Hand.User]::SystemParametersInfo(0x9f, [int]$Window, [IntPtr]::Zero, 1) }
   'contrast' {
     # How large it is, what it says, and the name of a theme: without one Windows takes its own.

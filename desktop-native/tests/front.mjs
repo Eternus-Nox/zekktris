@@ -129,6 +129,7 @@ async function icon() {
   if (await there(TASKBAR, ICON)) return TASKBAR;
   if (!(await there('Overflow', ICON))) await hand('click', TASKBAR, ARROW);
   await hand('find', 'Overflow', ICON);
+  await hand('sweep', 'Overflow', ICON);
   await wait(500);
   return 'Overflow';
 }
@@ -157,10 +158,12 @@ const works = async () => {
 before(async () => {
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force; Start-Sleep 2');
   const [x, y, width] = at(await hand('find', 'Character Map$', '^Character Map$'));
-  await hand('pull', x + width / 2, y + 12, 1500, 300);
+  await hand('pull', x + width / 2, y + 12, 760, 200);
+  const scheme = 'HKCU:\\\\Software\\\\Classes\\\\zekktris';
+  powershell(`New-Item -Force '${scheme}\\\\shell\\\\open\\\\command' -Value '"${PROGRAM}" "%1"' | Out-Null; Set-ItemProperty '${scheme}' 'URL Protocol' ''`);
 });
 after(() => (other.kill(), powershell('Set-DisplayResolution -Width 1024 -Height 768 -Force')));
-for (const way of ['plain', 'again', 'mouse', 'mouse-later', 'key', 'key-later', 'attach', 'switch', 'alt', 'small', '']) {
+for (const way of ['plain', 'later', 'above', 'activator', 'protocol']) {
   process.env.ZK_WAY = way;
   const made = way;
   test(`the way is ${way}`, () => { process.env.ZK_WAY = made; });
