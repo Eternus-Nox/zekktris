@@ -4,6 +4,7 @@ use super::pictures::BUILT_IN;
 use super::{data_folder, id, registry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::{fs, thread};
 use url::Url;
@@ -28,6 +29,14 @@ enum Order {
 
 /// Who is told which one somebody has clicked. That comes from threads of Windows.
 type Clicked = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Somebody has clicked one, and the window hasn't come forward yet.
+static CLICKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window comes forward because somebody has clicked a notification. It is true once for each click.
+pub fn was_clicked() -> bool {
+    CLICKED.swap(false, Ordering::SeqCst)
+}
 
 impl Notes {
     pub fn new(clicked: impl Fn(String) + Send + Sync + 'static) -> Notes {
@@ -106,6 +115,7 @@ fn show(note: &Note, id: &HSTRING, clicked: &Clicked) -> Result<ToastNotificatio
     toast.SetGroup(&GROUP.into())?;
     let (key, clicked) = (note.key.clone(), clicked.clone());
     toast.Activated(&TypedEventHandler::new(move |_, _| {
+        CLICKED.store(true, Ordering::SeqCst);
         clicked(key.clone());
         Ok(())
     }))?;

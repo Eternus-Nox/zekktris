@@ -6,7 +6,9 @@
 // only for a computer that nobody needs afterwards: it changes the screen and the browser's entries, and locks it at the end.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { colourAt, forget, hand, screen, until, wait } from './app.mjs';
@@ -21,7 +23,11 @@ const end = (program) => new Promise((done) => program.on('exit', done));
 const logged = () => readFileSync(`${FOLDER}/log.txt`, 'utf8');
 
 const keys = (what) => powershell(`Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.SendKeys]::SendWait('${what}')`);
+/** Left, top, width and height, out of what the hand says. */
+const at = (line) => line.match(/ at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
 const inFront = async (app) => Number(await hand('front')) === app.program.pid;
+/** Its window, whatever it is called right now. */
+const OWN = '^Window Class ';
 /** Those that somebody can see: one without a name is never drawn. */
 const windows = async (app) =>
   (await hand('windows')).split(/\r?\n/).filter((line) => line.startsWith(`${app.program.pid} `) && !/^\d+ \w+ ""/.test(line));
@@ -76,7 +82,7 @@ before(() => assert.ok(!existsSync(FOLDER), 'somebody uses Zekktris on this comp
 
 /** One start of the app. `run` gets its page (`js`), its program and its server. */
 function app(name, run, ...given) {
-  test(name, { timeout: 180_000 + 4_000 * (process.env.ZK_TIMES ?? 0) }, async () => {
+  test(name, { timeout: 180_000 }, async () => {
     const home = await server();
     const js = obedient(home);
     writes(home);
@@ -85,6 +91,8 @@ function app(name, run, ...given) {
     try {
       await js('1');
       console.log(`"${name}": the page spoke ${Date.now() - began} ms after the start`);
+      // No person has started it, and then Windows 10 leaves it behind.
+      if (!given.includes('--hidden')) await hand('press', BOUNDS.x + 300, BOUNDS.y + 16);
       await run({ home, js, program, ended: end(program) });
     } catch (error) {
       screen(`failed ${name}`);
@@ -97,6 +105,32 @@ function app(name, run, ...given) {
     }
   });
 }
+
+test('a double click brings it to the front, and its page gets the keys', { timeout: 60_000 }, async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'zk-start-'));
+  copyFileSync(PROGRAM, join(folder, 'Zekktris.exe'));
+  const home = await server();
+  const js = obedient(home);
+  writes(home);
+  spawn('explorer', [folder]);
+  try {
+    const [x, y, width, height] = at(await hand('find', 'CabinetWClass', '^Zekktris([.]exe)?$'));
+    await hand('press', x + width / 2, y + height / 2, 'twice');
+    await until('the page', () => home.wanted('/next'));
+    const program = powershell('(Get-Process Zekktris).Id');
+    await until('it is in front', async () => (await hand('front')) === program);
+    assert.ok(await js('document.hasFocus()'));
+    screen('after a double click');
+  } catch (error) {
+    screen('failed after a double click');
+    throw error;
+  } finally {
+    powershell(`Stop-Process -Name Zekktris -ErrorAction SilentlyContinue; (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() }`);
+    await home.stop();
+    await forget(FOLDER);
+    await forget(folder);
+  }
+});
 
 // ── The icon beside the clock ──
 
@@ -133,7 +167,6 @@ app('the icon beside the clock leads back to the window, and its menu ends the a
   assert.match(await hand('click', place, ICON), /3 unread/);
   await until('the window is back', () => inFront(app));
 
-  const at = (line) => line.match(/ at (\d+),(\d+),(\d+),(\d+)/).slice(1).map(Number);
   const [x, , wide] = at(await hand('click', await icon(), ICON, 'right'));
   await hand('find', MENU, 'Quit');
   screen('the menu of the icon');
@@ -190,7 +223,7 @@ app('a notification comes up, and a click on it brings the window', async (app) 
   })()`);
   await wait(500);
   await notify('Sam', { body: 'hello <b>there</b> & "you"', tag: '7' });
-  const [x, y] = (await hand('find', NOTE, '^Sam$')).match(/ at (\d+),(\d+)/).slice(1).map(Number);
+  const [x, y] = at(await hand('find', NOTE, '^Sam$'));
   await wait(1_000);
   screen('a notification');
   // The picture of the website's theme stands before the name.
@@ -213,36 +246,25 @@ app('a notification comes up, and a click on it brings the window', async (app) 
 
 // ── What can be shared ──
 
-/** A page with one large button. `through`: what is asked for the screen. `answers`: what came of it. */
+/** A page with one large button that asks for the screen. `answers`: what came of it. */
 const SHARES = `void (() => {
-  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button><iframe style="position:fixed;width:1px;height:1px"></iframe>';
-  Object.assign(window, { asked: 0, answers: [], through: navigator.mediaDevices });
-  document.querySelector('button').onclick = () => ++asked && through.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
+  document.body.innerHTML = '<button style="position:fixed;inset:0;width:100%;height:100%;font:32px system-ui">Show my screen</button>';
+  Object.assign(window, { asked: 0, answers: [] });
+  document.querySelector('button').onclick = () => ++asked && navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }).then((stream) => answers.push(stream), (error) => answers.push(String(error)));
 })()`;
-/** While it asks the window stays out of every picture. The page of a frame can ask without the app, so then it is seen. */
-const SEEN = `void (through = document.querySelector('iframe').contentWindow.navigator.mediaDevices)`;
 const BUTTON = [BOUNDS.x + 200, BOUNDS.y + 300];
 const answer = (app, count) => until('an answer', async () => (await app.js('answers.length')) >= count && app.js('String(answers.at(-1))'));
 
 app('the browser asks what to share, and a change of mind is no fault', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  await app.js(SEEN);
   await hand('press', ...BUTTON);
-  await hand('find', 'At home', '^Cancel$');
+  await hand('find', OWN, '^Cancel$');
   await wait(2_000);
   screen('what to share');
   keys('{ESC}');
   assert.match(await answer(app, 1), /NotAllowedError/);
-
-  await app.js('void (through = navigator.mediaDevices)');
-  await hand('press', ...BUTTON);
-  await hand('find', 'At home', '^Cancel$');
-  screen('a picture while it asks');
-  keys('{ESC}');
-  assert.match(await answer(app, 2), /NotAllowedError/);
-  await wait(500);
-  screen('after a change of mind');
+  await until('the window has its name again', async () => /"At home"/.test(await windows(app)));
 });
 
 app('the list of what can be shared has room in the smallest window', async (app) => {
@@ -252,16 +274,15 @@ app('the list of what can be shared has room in the smallest window', async (app
   await wait(500);
   const [, width, height] = String(await windows(app)).match(/ at \d+,\d+,(\d+),(\d+)/).map(Number);
   assert.ok(width < 520 && height < 600, `${width} x ${height}`);
-  await app.js(SEEN);
   await hand('press', ...BUTTON);
-  await hand('find', 'At home', '^Cancel$');
+  await hand('find', OWN, '^Cancel$');
   await wait(1_500);
   screen('what to share in the smallest window');
   for (const part of ['^Window$', '^Entire Screen$', '^Share$', '^Cancel$']) {
-    const [x, y, wide, high] = (await hand('find', 'At home', part)).match(/ at (\d+),(\d+),(\d+),(\d+)/).slice(1).map(Number);
+    const [x, y, wide, high] = at(await hand('find', OWN, part));
     assert.ok(x >= BOUNDS.x && y >= BOUNDS.y && x + wide < BOUNDS.x + width && y + high < BOUNDS.y + height, `${part} ${x} ${y}`);
   }
-  await hand('click', 'At home', '^Cancel$');
+  await hand('click', OWN, '^Cancel$');
   assert.match(await answer(app, 1), /NotAllowedError/);
 });
 
@@ -283,14 +304,19 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
       await until('it is in front', () => inFront(app));
       await app.js(SHARES);
       await hand('press', ...BUTTON);
-      await hand('find', 'At home', '^Cancel$');
+      await hand('find', OWN, '^Cancel$');
+      // The window that asks isn't in the list, also when the website gives it another name meanwhile.
+      await app.js(`document.title = '(3) At home'`);
       await wait(1_500);
-      if (what === 'monitor') await hand('click', 'At home', '^Entire Screen$');
+      const offered = (await hand('list', OWN)).match(/(?<=").*(?=" \(DesktopMediaSourceView\))/g);
+      assert.ok(offered.includes('Character Map') && !offered.some((one) => one.includes('At home')), offered.join());
+      if (what === 'monitor') await hand('click', OWN, '^Entire Screen$');
       await wait(1_000);
-      await hand('click', 'At home', name);
-      await hand('click', 'At home', itsSound, 'toggle');
-      await hand('click', 'At home', '^Share with Audio$');
+      await hand('click', OWN, name);
+      await hand('click', OWN, itsSound, 'toggle');
+      await hand('click', OWN, '^Share with Audio$');
       assert.match(await answer(app, 1), /MediaStream/);
+      await until('it has the name', async () => /"\(3\) At home"/.test(await windows(app)));
       const [sound, picture, surface, width, height] = await app.js(SHARED);
       assert.deepEqual([sound, picture, surface], ['audio live', 'video live', what]);
       assert.ok(width > 200 && height > 200, `${width} x ${height}`);
@@ -302,12 +328,12 @@ for (const [what, name, itsSound] of [['monitor', '^Entire screen$', 'system aud
   });
 }
 
-// The browser takes a picture of every window for its list, about once a second. Both wait for each other for ever when it
-// is closed while it takes one of ours. So ours stays out of it.
+// The browser takes a picture of every window in its list, about once a second. Both would wait for each other for ever if
+// the list were closed while it takes one of ours. So ours isn't in it.
 app('the list of what can be shared can be closed at any time', async (app) => {
   await app.js(SHARES);
   await until('it is in front', () => inFront(app));
-  await hand('again', ...BUTTON, process.env.ZK_TIMES ?? 20);
+  await hand('again', ...BUTTON, 20);
   // Now and then the list comes up only after the key, and then the next click lands on it.
   await until('an answer each time', async () => {
     const [asked, answers] = await app.js('[asked, answers.length]');
@@ -359,7 +385,7 @@ app('where everything is larger, the icons are drawn anew', async (app) => {
   powershell('Set-DisplayResolution -Width 1920 -Height 1080 -Force');
   try {
     await hand('scale', 2);
-    const where = async () => String(await windows(app)).match(/ at (-?\d+),(-?\d+),(\d+),(\d+)/).slice(1).map(Number);
+    const where = async () => at(String(await windows(app)));
     await until('the window has grown', async () => /^1[34]\d\d$/.test((await where())[2]));
     await wait(2_000);
     await icon();

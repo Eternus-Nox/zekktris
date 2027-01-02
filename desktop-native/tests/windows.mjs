@@ -164,7 +164,8 @@ async function write(app, text) {
 /** Opens the menu of a word with a red line. The browser looks words up behind everything else, and is slow at first. */
 const wrong = (app) => until('a menu with better words', async () => {
   await wait(1_000);
-  if (/^spellcheck/.test(await offered(app, 120, 62))) return true;
+  const offers = await offered(app, 120, 62);
+  if (/^spellcheck/.test(offers)) return offers;
   await app.key('Esc');
 });
 
@@ -180,9 +181,9 @@ app('a wrong word gets a red line, and the right mouse button knows a better one
 app('a word that somebody puts into the dictionary is right from then on', async (app) => {
   const dictionary = '$env:APPDATA\\Microsoft\\Spelling\\neutral\\default.dic';
   await write(app, 'a wrongg word ');
-  await wrong(app);
-  // Behind the only better word.
-  await app.key('Down');
+  // Behind the better words. An older Windows has more of them.
+  const offers = await wrong(app);
+  for (const _ of offers.match(/spellcheck/g)) await app.key('Down');
   await app.key('Enter');
   try {
     await until('Windows knows it', () => powershell(`Get-Content "${dictionary}"`).includes('wrongg'));

@@ -187,7 +187,21 @@ test('both open their encrypted chat', { timeout: 120_000 }, async () => {
   await hangUp();
 });
 
-test('a file is chosen, sent and saved, and a question comes before its end', { timeout: 60_000 }, async () => {
+const ONCE = async () => {
+  const note = `(() => {
+    if (window.told) return told.length = 0;
+    const began = performance.now(), say = (what) => told.push(Math.round(performance.now() - began) + ' ' + what);
+    window.told = [];
+    const [fetches, confirms, Socket] = [window.fetch, window.confirm, WebSocket];
+    window.confirm = (text) => { const yes = confirms(text); say('confirm ' + yes); return yes; };
+    window.fetch = async (what, how) => {
+      const id = (how?.method ?? 'GET') + ' ' + String(what?.url ?? what).replace(/^.*[/]v1/, '');
+      try { const answer = await fetches(what, how); say(id + ' ' + answer.status); return answer; }
+      catch (error) { say(id + ' ' + error); throw error; }
+    };
+    new MutationObserver(() => say(document.querySelectorAll('[aria-label="Delete message"]').length + ' messages of mine')).observe(document.body, { childList: true, subtree: true });
+  })()`;
+  for (const page of [app, other]) await js(page, `void ${note}`);
   const name = `note ${Date.now()}.txt`, sent = join(scratch, name), saved = join(scratch, 'saved.txt');
   const inChat = (page) => js(page, `document.body.innerText.includes(${JSON.stringify(name)})`);
   writeFileSync(sent, 'written by the test');
@@ -204,8 +218,19 @@ test('a file is chosen, sent and saved, and a question comes before its end', { 
   assert.deepEqual((await until('the question', async () => (await app.look()).question))[0], ['Delete this message?']);
   await app.press('OK');
   await clicked;
-  for (const page of [app, other]) await until('the file to go', async () => !(await inChat(page)));
-});
+  try {
+    for (const page of [app, other]) await until('the file to go', async () => !(await inChat(page)));
+  } catch (error) {
+    const look = async () => { for (const page of [app, other]) console.log(page === app ? 'the app' : 'Chrome', await inChat(page), (await js(page, 'told')).filter((it, n, all) => it.replace(/^\d+/, '') !== all[n - 1]?.replace(/^\d+/, '')).join('\n  ')); };
+    await look();
+    await wait(25_000);
+    console.log('and 25 s later');
+    await look();
+    throw error;
+  }
+};
+test('a file is chosen, sent and saved, and a question comes before its end', { timeout: 120_000 }, ONCE);
+for (let n = 2; n <= (process.env.ZK_TIMES ?? 0); n++) test(`and again ${n}`, { timeout: 120_000 }, ONCE);
 
 test('the call is taken, and both hear each other', { timeout: 90_000 }, async () => {
   await click(other, 'a call', '/^start (a )?call/i');

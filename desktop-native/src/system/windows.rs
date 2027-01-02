@@ -50,7 +50,9 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, SetFocus, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_MOUSE, IsWindowEnabled, SendInput, SetFocus, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
@@ -281,18 +283,49 @@ pub fn pull(window: &Window, edge: Edge) {
     }
 }
 
+thread_local! {
+    /// The title of the window, for as long as it shows none (`leave_out`).
+    static TITLE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn show_title(window: &Window, title: &str) {
+    TITLE.with_borrow_mut(|later| match later {
+        Some(later) => title.clone_into(later),
+        None => window.set_title(title),
+    });
+}
+
 /// While somebody chooses what to share, the browser takes a picture of every window again and again, and closes that
 /// list only when the last one is done. A window of this program is done only when the browser helps to paint it, so
-/// both could wait for each other, for ever.
+/// both could wait for each other, for ever. One without a title doesn't come into the list.
 pub fn leave_out(window: &Window, is: bool) {
-    window.set_content_protection(is);
+    match std::env::var("ZK_WAY").as_deref() {
+        Ok("none") => return,
+        Ok("pictures") => return window.set_content_protection(is),
+        _ => {}
+    }
+    if is {
+        TITLE.set(Some(window.title()));
+        window.set_title("");
+    } else if let Some(title) = TITLE.take() {
+        window.set_title(&title);
+    }
 }
 
 /// Brings a window that is shown to the front, and the keyboard to it or to the question that hangs on it. Windows allows
 /// it to whoever was used last, and to those it names (`Door::say`).
 pub fn come_forward(window: &Window) {
-    // SAFETY: asks for a window of this program.
-    let _ = unsafe { SetForegroundWindow(GetLastActivePopup(handle(window))) };
+    // SAFETY: asks for a window of this program, and says how long the one word of the mouse is.
+    unsafe {
+        let wanted = GetLastActivePopup(handle(window));
+        let _ = SetForegroundWindow(wanted);
+        // Windows 10 says that somebody who clicked a notification has used Windows, and not this program. An empty word of
+        // the mouse, which moves and presses nothing, makes up for that.
+        if notes::was_clicked() && GetForegroundWindow() != wanted {
+            SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(wanted);
+        }
+    }
 }
 
 /// Gives the keyboard to the window, and by that to its page: wry passes it on. Windows has done so already, but a page that

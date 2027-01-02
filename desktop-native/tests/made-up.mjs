@@ -77,16 +77,17 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
     await forget();
     settings({ serverUrl: home.origin, ...of });
     await first?.();
-    const app = start(...given);
+    const app = start(...given), began = Date.now();
     try {
-      if (!first) await at(app, '/');
+      if (!first) await opens(app, began);
       await run(app);
       assert.equal(app.complaints, '');
       assert.equal((await app.end()).signal, null, 'it hangs at the end');
       good++;
     } catch (error) {
       bad++;
-      console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}`);
+      const asked = home.asked.map(({ at, path }) => `${path} after ${at - began} ms`);
+      console.log(`"${name}":\n${app.orders.map((order) => order.slice(0, 150)).join('\n')}\nThe server was asked for: ${asked.join(', ') || 'nothing'}`);
       error.message += `\n${app.orders.slice(-12).join('\n')}\n${app.complaints}`;
       screen(`failed ${name}`);
       throw error;
@@ -95,8 +96,14 @@ export function app(name, run, { given = [], of = {}, first } = {}) {
     }
   });
 }
-export const at = (app, path) =>
-  until(`the page ${path}`, () => app.js(`document.readyState === 'complete' && location.href === ${JSON.stringify(home.origin + path)}`));
+/** The first page. Now and then the browser of Windows takes half a minute for it, and that says nothing about a test. */
+async function opens(app, began) {
+  await at(app, '/', 45_000);
+  const time = Date.now() - began;
+  if (time > 8_000) console.log(`the first page took ${time} ms, and the server was asked after ${home.asked[0].at - began} ms`);
+}
+export const at = (app, path, ms) =>
+  until(`the page ${path}`, () => app.js(`document.readyState === 'complete' && location.href === ${JSON.stringify(home.origin + path)}`), ms);
 export const question = (app) => until('a question', async () => (await app.look()).question);
 
 /** Opens the window in which somebody chooses a server. Gives a function that types an address there. */

@@ -244,6 +244,10 @@ pub fn show_unread(window: &Window, count: u32) {
     window.set_badge_label((count > 0).then(|| count.to_string()));
 }
 
+pub fn show_title(window: &Window, title: &str) {
+    window.set_title(title);
+}
+
 /// Here the system takes the pictures for whoever chooses what to share. It can show this window too.
 pub fn leave_out(_: &Window, _: bool) {}
 

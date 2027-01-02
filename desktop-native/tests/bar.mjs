@@ -13,6 +13,12 @@ import { app, at, home, html, powershell, servers } from './made-up.mjs';
 const LIGHT = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize';
 before(() => powershell(`Set-DisplayResolution -Width 1920 -Height 1080 -Force
   Set-ItemProperty '${LIGHT}' AppsUseLightTheme 1; Set-ItemProperty '${LIGHT}' SystemUsesLightTheme 1`));
+/** The screen without the taskbar. That one is higher since Windows 11. */
+let ROOM;
+before(() => {
+  ROOM = powershell(`Start-Sleep 2; Add-Type -AssemblyName System.Windows.Forms
+    $room = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea; $room.X, $room.Y, $room.Width, $room.Height -join ','`).split(',').map(Number);
+});
 after(() => powershell('Set-DisplayResolution -Width 1024 -Height 768 -Force'));
 
 const PLACE = [300, 100, 900, 700];
@@ -48,7 +54,7 @@ bar('its buttons put the window away, make it large and small, and close it', as
   screen('the bar');
 
   await clicks(app, 'maximize');
-  await isAt(app, [0, 0, 1920, 1032], 'all of the screen but the taskbar');
+  await isAt(app, ROOM, 'all of the screen but the taskbar');
   assert.equal(await middle(app), 'Restore');
   screen('the bar of a large window');
   await clicks(app, 'maximize');
@@ -76,7 +82,7 @@ bar('the window goes with the bar, and its place is remembered', async (app) => 
 bar('a double click on the bar makes the window large, and small again', async (app) => {
   for (let time = 0; time < 4; time++) {
     await press(...MIDDLE, 'twice');
-    await isAt(app, [0, 0, 1920, 1032], 'large');
+    await isAt(app, ROOM, 'large');
     assert.equal(await middle(app), 'Restore');
     await hand('press', ...MIDDLE, 'twice');
     await isAt(app, PLACE, 'as before');
@@ -95,7 +101,7 @@ bar('the right mouse button opens the menu of every window', async (app) => {
     assert.equal(await opened(x + MIDDLE[0], y + MIDDLE[1]), 'Restore (no), Move, Size, Minimize, Maximize, Close');
     screen('the menu of the window');
     await hand('click', '^#32768', 'Maximize');
-    await isAt(app, [0, 0, 1920, 1032], 'large');
+    await isAt(app, ROOM, 'large');
     assert.equal(await opened(960, 16), 'Restore, Move (no), Size (no), Minimize, Maximize (no), Close');
     await hand('click', '^#32768', 'Restore');
     await isAt(app, PLACE, 'as before');
@@ -103,7 +109,7 @@ bar('the right mouse button opens the menu of every window', async (app) => {
 });
 
 bar('the keys open the menu of the window too', async (app) => {
-  for (const [letter, place] of [['x', [0, 0, 1920, 1032]], ['r', PLACE]]) {
+  for (const [letter, place] of [['x', ROOM], ['r', PLACE]]) {
     await app.key('Alt+Space');
     await wait(500);
     await app.key(letter);
@@ -114,21 +120,22 @@ bar('the keys open the menu of the window too', async (app) => {
 bar('the window snaps to the edges of the screen', async (app) => {
   const to = (toX, toY) => hand('pull', x + MIDDLE[0], y + MIDDLE[1], toX, toY);
   await to(0, 500);
-  await isAt(app, [0, 0, 960, 1032], 'the left half', LINE);
+  const LEFT = [0, 0, 960, ROOM[3]];
+  await isAt(app, LEFT, 'the left half', LINE);
   screen('the left half');
   await app.key('Esc');
   // From there it comes back as it was.
   await hand('pull', 450, 16, 1000, 300);
   await until('its own size', async () => String((await where(app)).slice(2)) === String([width, height]));
   await app.key('Win+Up');
-  await isAt(app, [0, 0, 1920, 1032], 'large');
+  await isAt(app, ROOM, 'large');
   // A large one comes off when it is pulled down, and stays under the mouse.
   await hand('pull', 960, 16, 960, 400);
   await until('its own size again', async () => String((await where(app)).slice(2)) === String([width, height]));
   const [left, top] = await where(app);
   assert.ok(left < 960 && left + width > 960 && top > 350 && top < 400, `${left} ${top}`);
   await app.key('Win+Left');
-  await isAt(app, [0, 0, 960, 1032], 'the left half by its key', LINE);
+  await isAt(app, LEFT, 'the left half by its key', LINE);
 });
 
 // Left, right and below the edges lie outside of what can be seen. Above, the page has to help.
@@ -215,7 +222,7 @@ bar('the app\'s own pages have the bar too, in the last colours of the website',
   await hand('press', left + 460 - 23, top + 16);
   await until('it is closed', async () => !(await app.look()).servers);
   await clicks(app, 'maximize');
-  await isAt(app, [0, 0, 1920, 1032], 'the big one goes on');
+  await isAt(app, ROOM, 'the big one goes on');
 }, { first: () => settings({ ...DARK, windowBounds: { x, y, width, height } }) });
 
 bar('no rule of a page keeps the bar away, and its own colours count', async (app) => {
@@ -241,7 +248,8 @@ bar('while another window is in front the bar keeps its colours', async (app) =>
     $form.Add_Shown({ $form.Activate() }); $form.ShowDialog()`], { stdio: 'ignore' });
   try {
     await hand('find', 'Another window', 'Another window');
-    await hand('press', 1000, 450);
+    // Windows 10 leaves it behind this one, which ends at 1200.
+    await hand('press', 1300, 450);
     await wait(500);
     assert.notEqual(Number(await hand('front')), app.program.pid);
     screen('another window is in front');
