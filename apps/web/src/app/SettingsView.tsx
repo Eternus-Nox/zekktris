@@ -1384,7 +1384,7 @@ function VoiceDeviceSettings() {
         </select>
         {devices.outputs.length === 0 && (
           <span className="block text-xs text-ink-3 mt-1">
-            Output device selection isn't supported in this browser. Audio uses your system default.
+            Calls play through the speaker your device uses. You can change it in the system's sound settings.
           </span>
         )}
       </label>

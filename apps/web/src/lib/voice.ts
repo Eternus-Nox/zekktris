@@ -973,6 +973,7 @@ export async function setSavedOutputDeviceId(deviceId: string): Promise<void> {
 
 export interface AudioDeviceList {
   inputs: MediaDeviceInfo[];
+  /** Empty where a call can't play through another speaker than the system's. */
   outputs: MediaDeviceInfo[];
   /**
    * True if device LABELS are populated. Browsers hide labels until
@@ -992,7 +993,9 @@ export async function listAudioDevices(): Promise<AudioDeviceList> {
   }
   const devices = await navigator.mediaDevices.enumerateDevices();
   const inputs = devices.filter((d) => d.kind === 'audioinput');
-  const outputs = devices.filter((d) => d.kind === 'audiooutput');
+  // Safari and the Mac app name their speakers too, but a call goes on through the one the system has chosen.
+  const canChoose = (await loadLivekit()).supportsAudioOutputSelection();
+  const outputs = canChoose ? devices.filter((d) => d.kind === 'audiooutput') : [];
   // Even with permission granted, Safari sometimes returns empty labels
   // for output devices. Inputs are the canonical signal — if THEIR
   // labels are filled in, the user has granted mic access at least once.
@@ -3371,6 +3374,13 @@ export async function setCameraEnabled(on: boolean): Promise<void> {
  * from microphone — denying the OS picker doesn't throw a
  * NotAllowedError, it just rejects with NotAllowedError → mapped here.
  */
+/** Whether the others hear the screen I share, too. Not every browser has its sound to give, and people may leave it out. */
+export function isScreenHeard(): boolean {
+  if (!room) return false;
+  const mine = (room.localParticipant as unknown as { trackPublications: Map<string, TrackPublicationLike> }).trackPublications;
+  return [...mine.values()].some((pub) => pub.source === 'screen_share_audio');
+}
+
 export async function setScreenShareEnabled(on: boolean): Promise<void> {
   if (!room) return;
   try {

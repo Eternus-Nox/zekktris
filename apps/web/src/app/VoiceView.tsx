@@ -55,6 +55,7 @@ import {
   setMicMuted,
   setDeafened,
   setCameraEnabled,
+  isScreenHeard,
   setScreenShareEnabled,
   isDeafened,
   subscribeOwnState,
@@ -907,7 +908,9 @@ export function VoiceView({
           <ScreenShare size={16} className="text-emerald-400 shrink-0" />
           <div className="flex-1 min-w-0 text-sm">
             <span className="text-emerald-300 font-medium">You're sharing your screen</span>
-            <span className="text-ink-2 hidden sm:inline"> — others in this call can see it.</span>
+            <span className="text-ink-2 hidden sm:inline">
+              {isScreenHeard() ? ' — others in this call can see and hear it.' : " — others in this call can see it, but not hear it."}
+            </span>
           </div>
           <button
             type="button"
